@@ -747,7 +747,7 @@ suspend fun performGeminiSearch(query: String, context: Context): String = withC
 
     try {
         val apiKey = BuildConfig.GEMINI_API_KEY
-        if (apiKey.isEmpty()) return@withContext "API Key is missing."
+        if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") return@withContext "API Key is missing."
 
         val jsonObj = JSONObject().apply {
             put("contents", JSONArray().apply {
