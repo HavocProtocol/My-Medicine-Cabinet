@@ -641,7 +641,7 @@ suspend fun queryMedicineOnline(
 
     val prompt = promptOverride ?: defaultPrompt
 
-    if (apiKey.isNotBlank() && apiKey != "MY_GEMINI_API_KEY") {
+    if (apiKey.isNotBlank()) {
         try {
             val jsonObj = JSONObject().apply {
                 put("contents", JSONArray().apply {
