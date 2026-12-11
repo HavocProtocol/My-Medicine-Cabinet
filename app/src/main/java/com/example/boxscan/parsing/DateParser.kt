@@ -9,6 +9,7 @@ data class ParsedPackageDate(
     val date: LocalDate,
     val epochMillis: Long,
     val isoDate: String,
+    val monthYearText: String,
     val displayText: String,
     val isMonthOnly: Boolean,
     val rawMatchedToken: String
@@ -215,8 +216,12 @@ class DateParser(
             return null
         }
 
-        val resolvedDate: LocalDate = if (day == null) {
-            if (isExpiry) yearMonth.atEndOfMonth() else yearMonth.atDay(1)
+        val resolvedDate: LocalDate = if (isExpiry) {
+            // Expiry dates across the app are month & year only, expiring on the 1st of the expiry month
+            if (day != null && (day < 1 || day > yearMonth.lengthOfMonth())) return null
+            yearMonth.atDay(1)
+        } else if (day == null) {
+            yearMonth.atDay(1)
         } else {
             if (day < 1 || day > yearMonth.lengthOfMonth()) return null
             LocalDate.of(year, month, day)
@@ -229,18 +234,16 @@ class DateParser(
 
         val epochMillis = resolvedDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
         val iso = String.format(Locale.US, "%04d-%02d-%02d", resolvedDate.year, resolvedDate.monthValue, resolvedDate.dayOfMonth)
-        val display = if (day == null) {
-            String.format(Locale.US, "%02d/%04d (%s)", month, year, iso)
-        } else {
-            iso
-        }
+        val monthYear = String.format(Locale.US, "%02d/%04d", month, year)
+        val display = if (isExpiry || day == null) monthYear else iso
 
         return ParsedPackageDate(
             date = resolvedDate,
             epochMillis = epochMillis,
             isoDate = iso,
+            monthYearText = monthYear,
             displayText = display,
-            isMonthOnly = (day == null),
+            isMonthOnly = (isExpiry || day == null),
             rawMatchedToken = rawToken
         )
     }

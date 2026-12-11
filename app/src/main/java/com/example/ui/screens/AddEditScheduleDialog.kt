@@ -22,6 +22,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -40,8 +41,15 @@ import com.example.schedule.ScheduleFrequency
 import com.example.schedule.ScheduleValidationError
 import com.example.schedule.ScheduledTimeSlot
 import com.example.services.LocalLlmConfig
+import com.example.ui.components.DosageFrequencySelector
+import com.example.ui.components.MonthYearPickerDialog
+import com.example.ui.components.encodeDaysMask
+import com.example.ui.components.formatDosageFrequencySummary
+import com.example.ui.components.parseDaysMask
 import com.example.ui.viewmodels.ScheduleViewModel
 import java.time.LocalDate
+import java.time.YearMonth
+import java.util.Locale
 
 private val STANDARD_DOSAGE_AMOUNTS = listOf(
     "0.25", "0.5", "1", "1.5", "2", "2.5", "3", "4", "5", "7.5", "10", "15", "20"
@@ -50,7 +58,7 @@ private val STANDARD_DOSAGE_AMOUNTS = listOf(
 private val STANDARD_REMINDER_TIMES: List<String> = buildList {
     for (hour in 0..23) {
         for (minute in listOf(0, 15, 30, 45)) {
-            add(String.format("%02d:%02d", hour, minute))
+            add(String.format(Locale.US, "%02d:%02d", hour, minute))
         }
     }
 }
@@ -195,20 +203,43 @@ fun AddEditScheduleDialog(
     var showStartDatePicker by remember { mutableStateOf(false) }
     var showEndDatePicker by remember { mutableStateOf(false) }
 
-    var frequencyType by remember {
-        mutableStateOf(initialSchedule?.frequencyType ?: ScheduleFrequency.DAILY.key)
+    val initialFreqEnum = remember(initialSchedule, defaultMed) {
+        when {
+            initialSchedule != null -> ScheduleFrequency.fromKey(initialSchedule.frequencyType)
+            !defaultMed?.dosageFrequencyType.isNullOrBlank() -> ScheduleFrequency.fromKey(defaultMed?.dosageFrequencyType)
+            else -> ScheduleFrequency.DAILY
+        }
     }
+    var frequencyType by remember { mutableStateOf(initialFreqEnum.key) }
     var selectedDaysOfWeek by remember {
         mutableStateOf(
-            initialSchedule?.selectedDaysMask
-                ?.split(",")
-                ?.mapNotNull { it.trim().toIntOrNull() }
-                ?.toSet()
-                ?: setOf(1, 2, 3, 4, 5, 6, 7)
+            when {
+                initialSchedule != null -> parseDaysMask(initialSchedule.selectedDaysMask).toSet().ifEmpty { setOf(1, 2, 3, 4, 5, 6, 7) }
+                !defaultMed?.dosageDaysMask.isNullOrBlank() -> parseDaysMask(defaultMed?.dosageDaysMask).toSet().ifEmpty { setOf(1, 3, 5) }
+                else -> setOf(1, 2, 3, 4, 5, 6, 7)
+            }
         )
     }
+    var intervalHoursText by remember {
+        val initHrs = initialSchedule?.intervalHours
+            ?: if (initialFreqEnum == ScheduleFrequency.EVERY_X_HOURS) defaultMed?.dosageIntervalValue else null
+        mutableStateOf((initHrs ?: 8).toString())
+    }
     var intervalDaysText by remember {
-        mutableStateOf((initialSchedule?.intervalDays ?: 2).toString())
+        val initDays = when {
+            initialSchedule != null && initialFreqEnum != ScheduleFrequency.WEEKLY -> initialSchedule.intervalDays
+            initialFreqEnum == ScheduleFrequency.INTERVAL_DAYS || initialFreqEnum == ScheduleFrequency.CUSTOM_REPEAT -> defaultMed?.dosageIntervalValue
+            else -> null
+        }
+        mutableStateOf((initDays ?: 2).toString())
+    }
+    var intervalWeeksText by remember {
+        val initWeeks = when {
+            initialSchedule != null && initialFreqEnum == ScheduleFrequency.WEEKLY -> ((initialSchedule.intervalDays ?: 7) / 7).coerceAtLeast(1)
+            initialFreqEnum == ScheduleFrequency.WEEKLY -> defaultMed?.dosageIntervalValue?.coerceAtLeast(1)
+            else -> null
+        }
+        mutableStateOf((initWeeks ?: 1).toString())
     }
 
     var timeSlots by remember {
@@ -220,9 +251,13 @@ fun AddEditScheduleDialog(
             else listOf(ScheduledTimeSlot(timeHm = "08:00", dosage = 1.0, unit = dosageUnit))
         )
     }
+    var firstDoseTimeHm by remember {
+        mutableStateOf(timeSlots.firstOrNull()?.timeHm ?: "08:00")
+    }
+    var showFirstDoseTimeDialog by remember { mutableStateOf(false) }
 
     var remindersEnabled by remember {
-        mutableStateOf(initialSchedule?.remindersEnabled ?: true)
+        mutableStateOf(initialSchedule?.remindersEnabled ?: (initialFreqEnum != ScheduleFrequency.AS_NEEDED))
     }
     var autoDeductInventory by remember {
         mutableStateOf(initialSchedule?.autoDeductInventory ?: true)
@@ -244,18 +279,77 @@ fun AddEditScheduleDialog(
         mutableStateOf(initialSchedule?.userNotes ?: "")
     }
 
-    // Expiry Protection state
-    var manualExpiryInputIso by remember(selectedMedicineId, selectedInventoryItem) {
+    // One-time async prefill when medicines finish loading from Room on initial dialog open
+    var didInitialMedPrefill by remember { mutableStateOf(defaultMed != null) }
+    LaunchedEffect(defaultMed?.id) {
+        val med = defaultMed
+        if (!didInitialMedPrefill && med != null && initialSchedule == null) {
+            didInitialMedPrefill = true
+            med.prescribedDosage
+                ?.trim()
+                ?.split(" ")
+                ?.firstOrNull()
+                ?.takeIf { it.toDoubleOrNull() != null }
+                ?.let { prefillDose ->
+                    dosageText = prefillDose
+                    isCustomDosageMode = prefillDose !in STANDARD_DOSAGE_AMOUNTS
+                }
+            med.administrationRoute?.takeIf { it.isNotBlank() }?.let { prefillRoute ->
+                if (prefillRoute in knownRouteKeys) {
+                    routeOfAdministration = prefillRoute
+                    customRouteText = ""
+                } else {
+                    routeOfAdministration = "Other"
+                    customRouteText = prefillRoute
+                }
+            }
+            if (!med.dosageFrequencyType.isNullOrBlank()) {
+                val medFreq = ScheduleFrequency.fromKey(med.dosageFrequencyType)
+                frequencyType = medFreq.key
+                when (medFreq) {
+                    ScheduleFrequency.EVERY_X_HOURS -> {
+                        intervalHoursText = (med.dosageIntervalValue ?: 8).coerceIn(1, 24).toString()
+                        remindersEnabled = true
+                    }
+                    ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> {
+                        intervalDaysText = (med.dosageIntervalValue ?: 2).coerceAtLeast(2).toString()
+                        remindersEnabled = true
+                    }
+                    ScheduleFrequency.WEEKLY -> {
+                        intervalWeeksText = (med.dosageIntervalValue ?: 1).coerceIn(1, 52).toString()
+                        remindersEnabled = true
+                    }
+                    ScheduleFrequency.SELECTED_DAYS -> {
+                        val parsedDays = parseDaysMask(med.dosageDaysMask).toSet()
+                        if (parsedDays.isNotEmpty()) selectedDaysOfWeek = parsedDays
+                        remindersEnabled = true
+                    }
+                    ScheduleFrequency.AS_NEEDED -> {
+                        remindersEnabled = false
+                    }
+                    ScheduleFrequency.DAILY -> {
+                        remindersEnabled = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Expiry Protection state (MM/YYYY)
+    var manualExpiryInput by remember(selectedMedicineId, selectedInventoryItem) {
         mutableStateOf(
             selectedInventoryItem?.expiryDate?.takeIf { it > 0L }?.let {
-                MedicationScheduleEngine.millisToLocalDateIso(it)
+                ExpiryService.formatExpiryMonthYear(it)
             } ?: ""
         )
     }
+    var showManualExpiryPicker by remember { mutableStateOf(false) }
     var acknowledgeExpiringSoon by remember(selectedMedicineId) { mutableStateOf(false) }
 
-    val effectiveExpiryMillis = remember(selectedInventoryItem, manualExpiryInputIso) {
-        val parsedManual = MedicationScheduleEngine.localDateIsoToStartOfDayMillis(manualExpiryInputIso)
+    val effectiveExpiryMillis = remember(selectedInventoryItem, manualExpiryInput) {
+        val parsedManual = ExpiryService.parseExpiryMonthYear(manualExpiryInput)?.let {
+            ExpiryService.yearMonthToStoredExpiryMillis(it)
+        }
         parsedManual ?: selectedInventoryItem?.expiryDate
     }
 
@@ -374,15 +468,75 @@ fun AddEditScheduleDialog(
         }
     }
 
+    if (showManualExpiryPicker) {
+        MonthYearPickerDialog(
+            initialYearMonth = ExpiryService.parseExpiryMonthYear(manualExpiryInput) ?: YearMonth.now().plusYears(1),
+            minAllowedYearMonth = YearMonth.now().plusMonths(1),
+            onDismiss = { showManualExpiryPicker = false },
+            onConfirm = { pickedYm ->
+                manualExpiryInput = ExpiryService.formatExpiryMonthYear(pickedYm)
+                showManualExpiryPicker = false
+            }
+        )
+    }
+
+    if (showFirstDoseTimeDialog) {
+        AlertDialog(
+            onDismissRequest = { showFirstDoseTimeDialog = false },
+            title = { Text(stringResource(R.string.sched_first_dose_time_label), fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    STANDARD_REMINDER_TIMES.forEach { t ->
+                        val isSelected = firstDoseTimeHm == t
+                        Surface(
+                            onClick = {
+                                firstDoseTimeHm = t
+                                showFirstDoseTimeDialog = false
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = t,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFirstDoseTimeDialog = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 12.dp, vertical = 16.dp)
                 .imePadding(),
+            contentAlignment = Alignment.Center
+        ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 600.dp),
             shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.background
         ) {
@@ -584,7 +738,7 @@ fun AddEditScheduleDialog(
                                                 val medInv = inventoryItems.filter { it.medicineId == med.id }
                                                     .maxByOrNull { it.expiryDate }
                                                 val expText = medInv?.expiryDate?.takeIf { it > 0L }?.let {
-                                                    MedicationScheduleEngine.millisToLocalDateIso(it)
+                                                    ExpiryService.formatExpiryMonthYear(it)
                                                 } ?: "-"
                                                 val medEval = MedicationScheduleEngine.evaluateExpirySafety(
                                                     medicineName = med.tradeName,
@@ -639,9 +793,39 @@ fun AddEditScheduleDialog(
                                                         selectedMedicineId = med.id
                                                         medicineSearchQuery = formatMedicineLabel(med)
                                                         isFilteringDropdown = false
-                                                        manualExpiryInputIso = medInv?.expiryDate?.takeIf { it > 0L }?.let {
-                                                            MedicationScheduleEngine.millisToLocalDateIso(it)
+                                                        manualExpiryInput = medInv?.expiryDate?.takeIf { it > 0L }?.let {
+                                                            ExpiryService.formatExpiryMonthYear(it)
                                                         } ?: ""
+                                                        // Auto-prefill saved dosage frequency from Medicine when creating a new schedule
+                                                        if (existingSchedule == null && !med.dosageFrequencyType.isNullOrBlank()) {
+                                                            val medFreq = ScheduleFrequency.fromKey(med.dosageFrequencyType)
+                                                            frequencyType = medFreq.key
+                                                            when (medFreq) {
+                                                                ScheduleFrequency.EVERY_X_HOURS -> {
+                                                                    intervalHoursText = (med.dosageIntervalValue ?: 8).coerceIn(1, 24).toString()
+                                                                    remindersEnabled = true
+                                                                }
+                                                                ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> {
+                                                                    intervalDaysText = (med.dosageIntervalValue ?: 2).coerceAtLeast(2).toString()
+                                                                    remindersEnabled = true
+                                                                }
+                                                                ScheduleFrequency.WEEKLY -> {
+                                                                    intervalWeeksText = (med.dosageIntervalValue ?: 1).coerceIn(1, 52).toString()
+                                                                    remindersEnabled = true
+                                                                }
+                                                                ScheduleFrequency.SELECTED_DAYS -> {
+                                                                    val parsedDays = parseDaysMask(med.dosageDaysMask).toSet()
+                                                                    if (parsedDays.isNotEmpty()) selectedDaysOfWeek = parsedDays
+                                                                    remindersEnabled = true
+                                                                }
+                                                                ScheduleFrequency.AS_NEEDED -> {
+                                                                    remindersEnabled = false
+                                                                }
+                                                                ScheduleFrequency.DAILY -> {
+                                                                    remindersEnabled = true
+                                                                }
+                                                            }
+                                                        }
                                                         acknowledgeExpiringSoon = false
                                                         validationErrors = emptyList()
                                                         submitErrorMessage = null
@@ -713,11 +897,14 @@ fun AddEditScheduleDialog(
                                     medicineName = selectedMedicine.tradeName,
                                     evaluation = expiryEvaluation,
                                     isExpiredOverride = isSelectedMedicineExpired,
-                                    manualExpiryInputIso = manualExpiryInputIso,
-                                    onManualExpiryChange = { manualExpiryInputIso = it },
+                                    manualExpiryInput = manualExpiryInput,
+                                    onManualExpiryChange = { manualExpiryInput = it },
+                                    onOpenExpiryPicker = { showManualExpiryPicker = true },
                                     onSaveConfirmedExpiry = {
                                         val medId = selectedMedicineId ?: return@ExpiryProtectionCard
-                                        val millis = MedicationScheduleEngine.localDateIsoToStartOfDayMillis(manualExpiryInputIso)
+                                        val millis = ExpiryService.parseExpiryMonthYear(manualExpiryInput)?.let {
+                                            ExpiryService.yearMonthToStoredExpiryMillis(it)
+                                        }
                                         if (millis != null) {
                                             viewModel.updateMedicineExpiryInCabinet(medId, millis)
                                         }
@@ -1000,208 +1187,220 @@ fun AddEditScheduleDialog(
                                     color = MaterialTheme.colorScheme.primary
                                 )
 
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Box(modifier = Modifier.weight(1f)) {
-                                        OutlinedTextField(
-                                            value = startDateIso,
-                                            onValueChange = { startDateIso = it },
-                                            readOnly = true,
-                                            label = { Text(stringResource(R.string.sched_start_date_label)) },
-                                            placeholder = { Text("YYYY-MM-DD") },
-                                            singleLine = true,
-                                            trailingIcon = {
-                                                IconButton(
-                                                    onClick = { showStartDatePicker = true },
-                                                    modifier = Modifier.testTag("open_start_date_picker_button")
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.CalendarMonth,
-                                                        contentDescription = stringResource(R.string.sched_start_date_label),
-                                                        tint = MaterialTheme.colorScheme.primary
-                                                    )
-                                                }
-                                            },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { showStartDatePicker = true }
-                                                .testTag("schedule_start_date_input")
-                                        )
-                                    }
+                                val selectedFreqEnum = ScheduleFrequency.fromKey(frequencyType)
+                                val parsedIntervalHours = intervalHoursText.trim().toIntOrNull()?.coerceIn(1, 24) ?: 8
+                                val effectiveDefaultDose = dosageText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
+                                val generatedHourlySlots = remember(firstDoseTimeHm, parsedIntervalHours, effectiveDefaultDose, dosageUnit) {
+                                    MedicationScheduleEngine.generateHourlyTimeSlots(
+                                        firstDoseTimeHm = firstDoseTimeHm,
+                                        intervalHours = parsedIntervalHours,
+                                        dosage = effectiveDefaultDose,
+                                        unit = dosageUnit
+                                    )
+                                }
 
-                                    Box(modifier = Modifier.weight(1f)) {
-                                        OutlinedTextField(
-                                            value = endDateIso,
-                                            onValueChange = { endDateIso = it },
-                                            readOnly = true,
-                                            label = { Text(stringResource(R.string.sched_end_date_label)) },
-                                            placeholder = { Text(stringResource(R.string.optional_placeholder)) },
-                                            singleLine = true,
-                                            isError = endDateIso.isNotBlank() && endDateIso < startDateIso,
-                                            trailingIcon = {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    if (endDateIso.isNotBlank()) {
-                                                        IconButton(
-                                                            onClick = { endDateIso = "" },
-                                                            modifier = Modifier.testTag("clear_end_date_button")
-                                                        ) {
-                                                            Icon(
-                                                                Icons.Default.Clear,
-                                                                contentDescription = stringResource(R.string.close),
-                                                                modifier = Modifier.size(18.dp)
-                                                            )
-                                                        }
-                                                    }
+                                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                                    val stackDates = maxWidth < 330.dp
+                                    val startDateField: @Composable (Modifier) -> Unit = { mod ->
+                                        Box(modifier = mod) {
+                                            OutlinedTextField(
+                                                value = startDateIso,
+                                                onValueChange = { startDateIso = it },
+                                                readOnly = true,
+                                                label = {
+                                                    Text(
+                                                        stringResource(R.string.sched_start_date_label),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                },
+                                                placeholder = { Text("YYYY-MM-DD") },
+                                                singleLine = true,
+                                                trailingIcon = {
                                                     IconButton(
-                                                        onClick = { showEndDatePicker = true },
-                                                        modifier = Modifier.testTag("open_end_date_picker_button")
+                                                        onClick = { showStartDatePicker = true },
+                                                        modifier = Modifier.testTag("open_start_date_picker_button")
                                                     ) {
                                                         Icon(
-                                                            Icons.Default.Event,
-                                                            contentDescription = stringResource(R.string.sched_end_date_label),
+                                                            Icons.Default.CalendarMonth,
+                                                            contentDescription = stringResource(R.string.sched_start_date_label),
                                                             tint = MaterialTheme.colorScheme.primary
                                                         )
                                                     }
-                                                }
-                                            },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { showEndDatePicker = true }
-                                                .testTag("schedule_end_date_input")
-                                        )
-                                    }
-                                }
-
-                                // Frequency Options
-                                val freqChoices = listOf(
-                                    ScheduleFrequency.DAILY.key to stringResource(R.string.sched_freq_daily),
-                                    ScheduleFrequency.SELECTED_DAYS.key to stringResource(R.string.sched_freq_selected_days),
-                                    ScheduleFrequency.INTERVAL_DAYS.key to stringResource(R.string.sched_freq_interval)
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    freqChoices.forEach { (key, label) ->
-                                        FilterChip(
-                                            selected = frequencyType == key,
-                                            onClick = { frequencyType = key },
-                                            label = { Text(label, fontSize = 12.sp) },
-                                            modifier = Modifier.testTag("freq_chip_$key")
-                                        )
-                                    }
-                                }
-
-                                if (frequencyType == ScheduleFrequency.SELECTED_DAYS.key) {
-                                    val dayLabels = listOf(
-                                        1 to stringResource(R.string.sched_day_mon),
-                                        2 to stringResource(R.string.sched_day_tue),
-                                        3 to stringResource(R.string.sched_day_wed),
-                                        4 to stringResource(R.string.sched_day_thu),
-                                        5 to stringResource(R.string.sched_day_fri),
-                                        6 to stringResource(R.string.sched_day_sat),
-                                        7 to stringResource(R.string.sched_day_sun)
-                                    )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        dayLabels.forEach { (dayNum, label) ->
-                                            val isSelected = dayNum in selectedDaysOfWeek
-                                            FilterChip(
-                                                selected = isSelected,
-                                                onClick = {
-                                                    selectedDaysOfWeek = if (isSelected) {
-                                                        selectedDaysOfWeek - dayNum
-                                                    } else {
-                                                        selectedDaysOfWeek + dayNum
-                                                    }
                                                 },
-                                                label = { Text(label, fontSize = 12.sp) }
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { showStartDatePicker = true }
+                                                    .testTag("schedule_start_date_input")
                                             )
                                         }
                                     }
-                                } else if (frequencyType == ScheduleFrequency.INTERVAL_DAYS.key) {
-                                    OutlinedTextField(
-                                        value = intervalDaysText,
-                                        onValueChange = { intervalDaysText = it },
-                                        label = { Text(stringResource(R.string.sched_interval_days_label)) },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+                                    val endDateField: @Composable (Modifier) -> Unit = { mod ->
+                                        Box(modifier = mod) {
+                                            OutlinedTextField(
+                                                value = endDateIso,
+                                                onValueChange = { endDateIso = it },
+                                                readOnly = true,
+                                                label = {
+                                                    Text(
+                                                        stringResource(R.string.sched_end_date_label),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                },
+                                                placeholder = { Text(stringResource(R.string.optional_placeholder)) },
+                                                singleLine = true,
+                                                isError = endDateIso.isNotBlank() && endDateIso < startDateIso,
+                                                trailingIcon = {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        if (endDateIso.isNotBlank()) {
+                                                            IconButton(
+                                                                onClick = { endDateIso = "" },
+                                                                modifier = Modifier.testTag("clear_end_date_button")
+                                                            ) {
+                                                                Icon(
+                                                                    Icons.Default.Clear,
+                                                                    contentDescription = stringResource(R.string.close),
+                                                                    modifier = Modifier.size(18.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                        IconButton(
+                                                            onClick = { showEndDatePicker = true },
+                                                            modifier = Modifier.testTag("open_end_date_picker_button")
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.Event,
+                                                                contentDescription = stringResource(R.string.sched_end_date_label),
+                                                                tint = MaterialTheme.colorScheme.primary
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { showEndDatePicker = true }
+                                                    .testTag("schedule_end_date_input")
+                                            )
+                                        }
+                                    }
+
+                                    if (stackDates) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            startDateField(Modifier.fillMaxWidth())
+                                            endDateField(Modifier.fillMaxWidth())
+                                        }
+                                    } else {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            startDateField(Modifier.weight(1f))
+                                            endDateField(Modifier.weight(1f))
+                                        }
+                                    }
                                 }
+
+                                // All 6 Frequency Modes (Daily, Every X Hours, Every X Days, Weekly, Selected Days, As Needed)
+                                DosageFrequencySelector(
+                                    selectedFrequency = selectedFreqEnum,
+                                    onFrequencySelected = { nextFreq ->
+                                        frequencyType = nextFreq.key
+                                        if (nextFreq == ScheduleFrequency.AS_NEEDED) {
+                                            remindersEnabled = false
+                                        }
+                                    },
+                                    intervalHoursText = intervalHoursText,
+                                    onIntervalHoursChange = { intervalHoursText = it },
+                                    intervalDaysText = intervalDaysText,
+                                    onIntervalDaysChange = { intervalDaysText = it },
+                                    intervalWeeksText = intervalWeeksText,
+                                    onIntervalWeeksChange = { intervalWeeksText = it },
+                                    selectedDaysOfWeek = selectedDaysOfWeek,
+                                    onToggleDayOfWeek = { dayNum ->
+                                        selectedDaysOfWeek = if (dayNum in selectedDaysOfWeek) {
+                                            selectedDaysOfWeek - dayNum
+                                        } else {
+                                            selectedDaysOfWeek + dayNum
+                                        }
+                                    },
+                                    showFirstDoseTimeControl = true,
+                                    firstDoseTimeHm = firstDoseTimeHm,
+                                    onClickFirstDoseTime = { showFirstDoseTimeDialog = true },
+                                    hourlyPreviewTimes = generatedHourlySlots.map { it.timeHm },
+                                    testTagPrefix = "sched_freq"
+                                )
                             }
                         }
 
-                        // 4. REMINDER TIMES & MULTI-DOSE SLOTS (Section 6.3 Dropdowns)
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("schedule_step_times_card"),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.sched_times_section_label),
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 15.sp,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    TextButton(
-                                        onClick = {
-                                            val defaultDose = dosageText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
-                                            val nextSuggestedTime = when (timeSlots.size) {
-                                                1 -> "14:00"
-                                                2 -> "20:00"
-                                                else -> "22:00"
-                                            }
-                                            timeSlots = timeSlots + ScheduledTimeSlot(
-                                                timeHm = nextSuggestedTime,
-                                                dosage = defaultDose,
-                                                unit = dosageUnit
-                                            )
-                                        },
-                                        modifier = Modifier.testTag("add_time_slot_button")
-                                    ) {
-                                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(stringResource(R.string.sched_add_time_slot_btn), fontSize = 12.sp)
-                                    }
-                                }
+                        val activeFreqEnum = ScheduleFrequency.fromKey(frequencyType)
 
-                                timeSlots.forEachIndexed { idx, slot ->
-                                    TimeSlotDropdownRow(
-                                        index = idx,
-                                        slot = slot,
-                                        dosageUnit = dosageUnit,
-                                        canDelete = timeSlots.size > 1,
-                                        onTimeChange = { newTime ->
-                                            timeSlots = timeSlots.toMutableList().also {
-                                                it[idx] = slot.copy(timeHm = newTime)
-                                            }
-                                        },
-                                        onDosageChange = { newDose ->
-                                            timeSlots = timeSlots.toMutableList().also {
-                                                it[idx] = slot.copy(dosage = newDose)
-                                            }
-                                        },
-                                        onDelete = {
-                                            timeSlots = timeSlots.toMutableList().also { it.removeAt(idx) }
+                        // 4. REMINDER TIMES & MULTI-DOSE SLOTS (hidden for AS_NEEDED and auto-generated for EVERY_X_HOURS)
+                        if (activeFreqEnum != ScheduleFrequency.AS_NEEDED && activeFreqEnum != ScheduleFrequency.EVERY_X_HOURS) {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("schedule_step_times_card"),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.sched_times_section_label),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 15.sp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                val defaultDose = dosageText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
+                                                val nextSuggestedTime = when (timeSlots.size) {
+                                                    1 -> "14:00"
+                                                    2 -> "20:00"
+                                                    else -> "22:00"
+                                                }
+                                                timeSlots = timeSlots + ScheduledTimeSlot(
+                                                    timeHm = nextSuggestedTime,
+                                                    dosage = defaultDose,
+                                                    unit = dosageUnit
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("add_time_slot_button")
+                                        ) {
+                                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(stringResource(R.string.sched_add_time_slot_btn), fontSize = 12.sp)
                                         }
-                                    )
+                                    }
+
+                                    timeSlots.forEachIndexed { idx, slot ->
+                                        TimeSlotDropdownRow(
+                                            index = idx,
+                                            slot = slot,
+                                            dosageUnit = dosageUnit,
+                                            canDelete = timeSlots.size > 1,
+                                            onTimeChange = { newTime ->
+                                                timeSlots = timeSlots.toMutableList().also {
+                                                    it[idx] = slot.copy(timeHm = newTime)
+                                                }
+                                            },
+                                            onDosageChange = { newDose ->
+                                                timeSlots = timeSlots.toMutableList().also {
+                                                    it[idx] = slot.copy(dosage = newDose)
+                                                }
+                                            },
+                                            onDelete = {
+                                                timeSlots = timeSlots.toMutableList().also { it.removeAt(idx) }
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1226,21 +1425,23 @@ fun AddEditScheduleDialog(
                                     color = MaterialTheme.colorScheme.primary
                                 )
 
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.sched_enable_reminders_label),
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Switch(
-                                        checked = remindersEnabled,
-                                        onCheckedChange = { remindersEnabled = it },
-                                        modifier = Modifier.testTag("enable_reminders_switch")
-                                    )
+                                if (activeFreqEnum != ScheduleFrequency.AS_NEEDED) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.sched_enable_reminders_label),
+                                            fontSize = 14.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Switch(
+                                            checked = remindersEnabled,
+                                            onCheckedChange = { remindersEnabled = it },
+                                            modifier = Modifier.testTag("enable_reminders_switch")
+                                        )
+                                    }
                                 }
 
                                 Row(
@@ -1260,18 +1461,32 @@ fun AddEditScheduleDialog(
                                 }
 
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    OutlinedTextField(
-                                        value = snoozeMinutesText,
-                                        onValueChange = { snoozeMinutesText = it },
-                                        label = { Text(stringResource(R.string.sched_snooze_duration_label)) },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                        singleLine = true,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    if (activeFreqEnum != ScheduleFrequency.AS_NEEDED) {
+                                        OutlinedTextField(
+                                            value = snoozeMinutesText,
+                                            onValueChange = { snoozeMinutesText = it },
+                                            label = {
+                                                Text(
+                                                    stringResource(R.string.sched_snooze_duration_label),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                     OutlinedTextField(
                                         value = lowStockThresholdText,
                                         onValueChange = { lowStockThresholdText = it },
-                                        label = { Text(stringResource(R.string.sched_low_stock_threshold_label)) },
+                                        label = {
+                                            Text(
+                                                stringResource(R.string.sched_low_stock_threshold_label),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
@@ -1288,6 +1503,24 @@ fun AddEditScheduleDialog(
                         }
 
                         // 6. REVIEW SUMMARY CARD
+                        val reviewFreqSummary = formatDosageFrequencySummary(
+                            context = context,
+                            frequency = activeFreqEnum,
+                            intervalHours = intervalHoursText.trim().toIntOrNull(),
+                            intervalDays = intervalDaysText.trim().toIntOrNull(),
+                            intervalWeeks = intervalWeeksText.trim().toIntOrNull(),
+                            daysMask = encodeDaysMask(selectedDaysOfWeek)
+                        )
+                        val reviewSlots = when (activeFreqEnum) {
+                            ScheduleFrequency.AS_NEEDED -> emptyList()
+                            ScheduleFrequency.EVERY_X_HOURS -> MedicationScheduleEngine.generateHourlyTimeSlots(
+                                firstDoseTimeHm = firstDoseTimeHm,
+                                intervalHours = intervalHoursText.trim().toIntOrNull()?.coerceIn(1, 24) ?: 8,
+                                dosage = dosageText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0,
+                                unit = dosageUnit
+                            )
+                            else -> timeSlots
+                        }
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1314,11 +1547,15 @@ fun AddEditScheduleDialog(
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "• ${timeSlots.joinToString(", ") { s -> "${s.timeHm} (${s.dosage} $dosageUnit)" }}",
+                                    text = if (activeFreqEnum == ScheduleFrequency.AS_NEEDED) {
+                                        "• $dosageText $dosageUnit — $reviewFreqSummary"
+                                    } else {
+                                        "• ${reviewSlots.joinToString(", ") { s -> "${s.timeHm} (${s.dosage} $dosageUnit)" }}"
+                                    },
                                     fontSize = 12.sp
                                 )
                                 Text(
-                                    text = "• $startDateIso → ${endDateIso.ifBlank { "∞" }} ($frequencyType)",
+                                    text = "• $startDateIso → ${endDateIso.ifBlank { "∞" }} ($reviewFreqSummary)",
                                     fontSize = 12.sp
                                 )
                                 Text(
@@ -1354,6 +1591,7 @@ fun AddEditScheduleDialog(
                                         ScheduleValidationError.INVALID_REMINDER_TIME_FORMAT -> stringResource(R.string.sched_err_invalid_time)
                                         ScheduleValidationError.EMPTY_SELECTED_DAYS -> stringResource(R.string.sched_err_empty_days)
                                         ScheduleValidationError.INVALID_INTERVAL_DAYS -> stringResource(R.string.sched_err_invalid_interval)
+                                        ScheduleValidationError.INVALID_INTERVAL_HOURS -> stringResource(R.string.sched_err_invalid_hours)
                                         ScheduleValidationError.MEDICINE_EXPIRED ->
                                             stringResource(R.string.sched_expired_med_cannot_schedule)
                                         ScheduleValidationError.MEDICINE_EXPIRY_MISSING,
@@ -1364,7 +1602,7 @@ fun AddEditScheduleDialog(
                                         ScheduleValidationError.EXPIRING_SOON_NOT_ACKNOWLEDGED -> stringResource(
                                             R.string.sched_expiry_soon_warning,
                                             expiryEvaluation.medicineName,
-                                            expiryEvaluation.expiryDateIso ?: "",
+                                            expiryEvaluation.expiryDisplayMonthYear ?: expiryEvaluation.expiryDateIso ?: "",
                                             expiryEvaluation.daysRemaining ?: 0
                                         )
                                     }
@@ -1410,6 +1648,29 @@ fun AddEditScheduleDialog(
                                 return@Button
                             }
                             val selectedMed = selectedMedicine
+                            val submitFreq = ScheduleFrequency.fromKey(frequencyType)
+                            val submitDose = dosageText.toDoubleOrNull() ?: 0.0
+                            val submitIntervalHours = if (submitFreq == ScheduleFrequency.EVERY_X_HOURS) {
+                                intervalHoursText.trim().toIntOrNull()
+                            } else null
+                            val submitIntervalDays = when (submitFreq) {
+                                ScheduleFrequency.WEEKLY -> intervalWeeksText.trim().toIntOrNull()?.takeIf { it in 1..52 }?.times(7) ?: 0
+                                ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> intervalDaysText.trim().toIntOrNull() ?: 0
+                                else -> 1
+                            }
+                            val submitSlots = when (submitFreq) {
+                                ScheduleFrequency.AS_NEEDED -> emptyList()
+                                ScheduleFrequency.EVERY_X_HOURS -> {
+                                    val validHrs = submitIntervalHours?.takeIf { it in 1..24 } ?: 8
+                                    MedicationScheduleEngine.generateHourlyTimeSlots(
+                                        firstDoseTimeHm = firstDoseTimeHm,
+                                        intervalHours = validHrs,
+                                        dosage = submitDose.takeIf { it > 0.0 } ?: 1.0,
+                                        unit = dosageUnit
+                                    )
+                                }
+                                else -> timeSlots
+                            }
                             val draft = ScheduleDraftInput(
                                 scheduleId = existingSchedule?.id,
                                 medicineId = selectedMed?.id,
@@ -1417,17 +1678,18 @@ fun AddEditScheduleDialog(
                                 medicineName = selectedMed?.tradeName ?: "",
                                 strength = selectedMed?.strength,
                                 formulation = selectedMed?.form,
-                                defaultDosage = dosageText.toDoubleOrNull() ?: 0.0,
+                                defaultDosage = submitDose,
                                 dosageUnit = dosageUnit,
                                 routeOfAdministration = resolvedRoute,
                                 instructions = instructions.ifBlank { null },
                                 startDateIso = startDateIso,
                                 endDateIso = endDateIso.ifBlank { null },
-                                frequency = ScheduleFrequency.fromKey(frequencyType),
+                                frequency = submitFreq,
                                 selectedDaysOfWeek = selectedDaysOfWeek,
-                                intervalDays = intervalDaysText.toIntOrNull() ?: 1,
-                                timeSlots = timeSlots,
-                                remindersEnabled = remindersEnabled,
+                                intervalDays = submitIntervalDays,
+                                intervalHours = submitIntervalHours,
+                                timeSlots = submitSlots,
+                                remindersEnabled = if (submitFreq == ScheduleFrequency.AS_NEEDED) false else remindersEnabled,
                                 snoozeMinutes = snoozeMinutesText.toIntOrNull() ?: 15,
                                 autoDeductInventory = autoDeductInventory,
                                 lowStockThreshold = lowStockThresholdText.toDoubleOrNull() ?: 5.0,
@@ -1468,7 +1730,7 @@ fun AddEditScheduleDialog(
                         enabled = selectedMedicine != null && !isBlockedByExpiry,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp)
+                            .heightIn(min = 52.dp)
                             .testTag("save_schedule_button"),
                         shape = RoundedCornerShape(14.dp)
                     ) {
@@ -1476,11 +1738,14 @@ fun AddEditScheduleDialog(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = stringResource(R.string.sched_save_schedule_btn),
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1623,12 +1888,14 @@ private fun ExpiryProtectionCard(
     medicineName: String,
     evaluation: ExpiryEvaluationResult,
     isExpiredOverride: Boolean = false,
-    manualExpiryInputIso: String,
+    manualExpiryInput: String,
     onManualExpiryChange: (String) -> Unit,
+    onOpenExpiryPicker: () -> Unit,
     onSaveConfirmedExpiry: () -> Unit,
     acknowledgeExpiringSoon: Boolean,
     onAcknowledgeChange: (Boolean) -> Unit
 ) {
+    val displayExpiry = evaluation.expiryDisplayMonthYear ?: evaluation.expiryDateIso ?: ""
     when {
         isExpiredOverride || evaluation.status == ExpirySafetyStatus.EXPIRED -> {
             Card(
@@ -1656,15 +1923,17 @@ private fun ExpiryProtectionCard(
                             color = Color(0xFFB91C1C),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.testTag("schedule_expired_medicine_warning_text")
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("schedule_expired_medicine_warning_text")
                         )
                     }
-                    if (!evaluation.expiryDateIso.isNullOrBlank()) {
+                    if (displayExpiry.isNotBlank()) {
                         Text(
                             text = stringResource(
                                 R.string.sched_expiry_expired_warning,
                                 medicineName.ifBlank { evaluation.medicineName },
-                                evaluation.expiryDateIso
+                                displayExpiry
                             ),
                             color = Color(0xFF991B1B),
                             fontSize = 12.sp
@@ -1691,7 +1960,7 @@ private fun ExpiryProtectionCard(
                         text = stringResource(
                             R.string.sched_expiry_soon_warning,
                             medicineName.ifBlank { evaluation.medicineName },
-                            evaluation.expiryDateIso ?: "",
+                            displayExpiry,
                             evaluation.daysRemaining ?: 0
                         ),
                         color = Color(0xFF92400E),
@@ -1713,10 +1982,11 @@ private fun ExpiryProtectionCard(
                         Text(
                             text = stringResource(
                                 R.string.sched_expiry_soon_ack_checkbox,
-                                evaluation.expiryDateIso ?: ""
+                                displayExpiry
                             ),
                             color = Color(0xFF92400E),
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
@@ -1751,18 +2021,28 @@ private fun ExpiryProtectionCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedTextField(
-                            value = manualExpiryInputIso,
+                            value = manualExpiryInput,
                             onValueChange = onManualExpiryChange,
-                            label = { Text(stringResource(R.string.expiry_date)) },
-                            placeholder = { Text("YYYY-MM-DD") },
+                            label = { Text("${stringResource(R.string.expiry_date)} (${stringResource(R.string.expiry_month_year_format_hint)})") },
+                            placeholder = { Text(stringResource(R.string.box_scan_expiry_placeholder)) },
                             singleLine = true,
+                            trailingIcon = {
+                                IconButton(onClick = onOpenExpiryPicker) {
+                                    Icon(
+                                        Icons.Default.DateRange,
+                                        contentDescription = stringResource(R.string.pick_expiry_month_year_cd)
+                                    )
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("confirm_missing_expiry_input")
                         )
                         Button(
                             onClick = onSaveConfirmedExpiry,
-                            modifier = Modifier.testTag("confirm_missing_expiry_button")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("confirm_missing_expiry_button")
                         ) {
                             Text(stringResource(R.string.sched_expiry_confirm_btn), fontSize = 12.sp)
                         }
@@ -1788,7 +2068,7 @@ private fun ExpiryProtectionCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "${stringResource(R.string.expiry_date)}: ${evaluation.expiryDateIso ?: ""}",
+                    text = "${stringResource(R.string.expiry_date)}: $displayExpiry",
                     color = Color(0xFF166534),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium

@@ -34,7 +34,8 @@ import com.example.services.PremiumFeature
 fun HelpCenterScreen(
     onBack: () -> Unit,
     onNavigateToLiveChat: () -> Unit,
-    onNavigateToPremiumSubscription: () -> Unit
+    onNavigateToPremiumSubscription: () -> Unit,
+    onNavigateToBugReport: () -> Unit = {}
 ) {
     val context = LocalContext.current
 
@@ -324,6 +325,41 @@ fun HelpCenterScreen(
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
+            }
+
+            // Dedicated Bug & Technical Issue Reporting Card (Free for all users, separate from Customer Support)
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("help_center_report_bug_card"),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    HelpCenterFeatureRow(
+                        icon = Icons.Outlined.BugReport,
+                        title = stringResource(R.string.report_a_bug_title),
+                        subtitle = stringResource(R.string.report_a_bug_subtitle)
+                    )
+                    OutlinedButton(
+                        onClick = onNavigateToBugReport,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("help_center_report_bug_button")
+                    ) {
+                        Icon(Icons.Outlined.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.report_a_bug_title),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
     }

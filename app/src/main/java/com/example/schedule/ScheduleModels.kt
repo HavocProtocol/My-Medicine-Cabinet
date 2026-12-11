@@ -5,13 +5,16 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 enum class ScheduleFrequency(val key: String) {
+    EVERY_X_HOURS("EVERY_X_HOURS"),
     DAILY("DAILY"),
-    SELECTED_DAYS("SELECTED_DAYS"),
     INTERVAL_DAYS("INTERVAL_DAYS"),
+    WEEKLY("WEEKLY"),
+    SELECTED_DAYS("SELECTED_DAYS"),
+    AS_NEEDED("AS_NEEDED"),
     CUSTOM_REPEAT("CUSTOM_REPEAT");
 
     companion object {
-        fun fromKey(key: String): ScheduleFrequency =
+        fun fromKey(key: String?): ScheduleFrequency =
             entries.find { it.key.equals(key, ignoreCase = true) } ?: DAILY
     }
 }
@@ -81,6 +84,7 @@ data class ExpiryEvaluationResult(
     val medicineName: String,
     val expiryDateMillis: Long?,
     val expiryDateIso: String?,
+    val expiryDisplayMonthYear: String? = null,
     val daysRemaining: Int?,
     val canActivateSchedule: Boolean,
     val requiresExpiringSoonAcknowledgment: Boolean = false,
@@ -98,6 +102,7 @@ enum class ScheduleValidationError {
     INVALID_SLOT_DOSAGE,
     EMPTY_SELECTED_DAYS,
     INVALID_INTERVAL_DAYS,
+    INVALID_INTERVAL_HOURS,
     MEDICINE_EXPIRED,
     MEDICINE_EXPIRY_MISSING,
     MEDICINE_EXPIRY_INVALID,
@@ -124,6 +129,7 @@ data class ScheduleDraftInput(
     val frequency: ScheduleFrequency = ScheduleFrequency.DAILY,
     val selectedDaysOfWeek: Set<Int> = setOf(1, 2, 3, 4, 5, 6, 7), // 1=Mon..7=Sun
     val intervalDays: Int? = null,
+    val intervalHours: Int? = null,
     val timeSlots: List<ScheduledTimeSlot>,
     val remindersEnabled: Boolean = true,
     val autoDeductInventory: Boolean = true,

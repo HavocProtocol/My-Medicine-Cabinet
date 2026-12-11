@@ -88,9 +88,8 @@ class MockMedInfoProvider : MedInfoService {
 }
 
 /**
- * All capabilities governed by the unified Home Medicine Cabinet Premium entitlement system.
- * Note: There is no standalone Local LLM purchase or separate add-on; Local LLM, AI Voice Search,
- * Online Medicine Search, and Human Assistance via Live Chat are all included in the single Premium plan.
+ * All capabilities governed by the unified Home Medicine Cabinet Premium entitlement system:
+ * AI Voice Search, Online Medicine Search, and Human Assistance via Live Chat are all included in the single Premium plan.
  */
 enum class PremiumFeature(
     val key: String,
@@ -101,11 +100,6 @@ enum class PremiumFeature(
         key = "AI_VOICE_SEARCH",
         title = "AI Voice Search",
         description = "Search for medicines hands-free using natural voice queries."
-    ),
-    LOCAL_LLM(
-        key = "LOCAL_LLM",
-        title = "On-Device Local LLM Access",
-        description = "Use supported local AI models for private, on-device medicine assistance."
     ),
     ONLINE_MEDICINE_SEARCH(
         key = "ONLINE_MEDICINE_SEARCH",
@@ -121,8 +115,11 @@ enum class PremiumFeature(
 
 enum class SubscriptionStatus(val key: String, val displayLabel: String) {
     FREE("FREE", "Free Plan"),
+    TRIAL("TRIAL", "Free Trial"),
     ACTIVE("ACTIVE", "Active Premium"),
     CANCELLED("CANCELLED", "Cancelled"),
+    GRACE_PERIOD("GRACE_PERIOD", "Grace Period"),
+    PAYMENT_FAILED("PAYMENT_FAILED", "Payment Failed"),
     EXPIRED("EXPIRED", "Expired"),
     PENDING("PENDING", "Payment Pending"),
     VERIFICATION_FAILED("VERIFICATION_FAILED", "Verification Failed");
@@ -152,14 +149,18 @@ data class SubscriptionState(
     val autoRenewEnabled: Boolean = false,
     val isRestored: Boolean = false,
     val lastVerifiedAtMillis: Long = System.currentTimeMillis(),
-    val verificationErrorMessage: String? = null
+    val verificationErrorMessage: String? = null,
+    val userId: String? = null,
+    val source: String = "local"
 ) {
     fun isEntitled(nowMillis: Long = System.currentTimeMillis()): Boolean {
         if (verificationErrorMessage != null || status == SubscriptionStatus.VERIFICATION_FAILED) {
             return false
         }
         return when (status) {
-            SubscriptionStatus.ACTIVE -> {
+            SubscriptionStatus.ACTIVE,
+            SubscriptionStatus.TRIAL,
+            SubscriptionStatus.GRACE_PERIOD -> {
                 renewsOrExpiresAtMillis == null || renewsOrExpiresAtMillis > nowMillis
             }
             SubscriptionStatus.CANCELLED -> {
@@ -167,6 +168,7 @@ data class SubscriptionState(
                 renewsOrExpiresAtMillis != null && renewsOrExpiresAtMillis > nowMillis
             }
             SubscriptionStatus.FREE,
+            SubscriptionStatus.PAYMENT_FAILED,
             SubscriptionStatus.EXPIRED,
             SubscriptionStatus.PENDING,
             SubscriptionStatus.VERIFICATION_FAILED -> false
@@ -182,9 +184,8 @@ class PremiumAccessRequiredException(
 /**
  * Single authoritative Premium subscription and entitlement manager governing:
  * 1. AI Voice Search
- * 2. On-Device Local LLM Access
- * 3. AI-Powered Online Medicine Search
- * 4. Human Assistance via Live Chat (Online Help Center)
+ * 2. AI-Powered Online Medicine Search
+ * 3. Human Assistance via Live Chat (Online Help Center)
  *
  * Never grants false active status when entitlement verification fails.
  */
@@ -199,6 +200,8 @@ object PremiumEntitlementManager {
     private const val KEY_IS_RESTORED = "subscription_is_restored"
     private const val KEY_VERIFICATION_ERROR = "subscription_verification_error"
     private const val KEY_PURCHASE_HISTORY_PLAN = "subscription_last_purchased_plan"
+    private const val KEY_SUBSCRIPTION_USER_ID = "subscription_user_id"
+    private const val KEY_SUBSCRIPTION_SOURCE = "subscription_source"
 
     const val PLAN_MONTHLY_ID = "hmc_premium_monthly"
     const val PLAN_ANNUAL_ID = "hmc_premium_annual"
@@ -244,6 +247,8 @@ object PremiumEntitlementManager {
         val startedAt = if (prefs.contains(KEY_STARTED_AT)) prefs.getLong(KEY_STARTED_AT, nowMillis) else null
         val expiresAt = if (prefs.contains(KEY_EXPIRES_AT)) prefs.getLong(KEY_EXPIRES_AT, 0L) else null
         val autoRenew = prefs.getBoolean(KEY_AUTO_RENEW, legacyBoolean)
+        val scopedUid = prefs.getString(KEY_SUBSCRIPTION_USER_ID, null)
+        val source = prefs.getString(KEY_SUBSCRIPTION_SOURCE, "local") ?: "local"
 
         var resolvedStatus = when {
             verificationErr != null -> SubscriptionStatus.VERIFICATION_FAILED
@@ -253,7 +258,10 @@ object PremiumEntitlementManager {
         }
 
         // Automatically transition expired subscriptions
-        if ((resolvedStatus == SubscriptionStatus.ACTIVE || resolvedStatus == SubscriptionStatus.CANCELLED) &&
+        if ((resolvedStatus == SubscriptionStatus.ACTIVE ||
+                resolvedStatus == SubscriptionStatus.CANCELLED ||
+                resolvedStatus == SubscriptionStatus.TRIAL ||
+                resolvedStatus == SubscriptionStatus.GRACE_PERIOD) &&
             expiresAt != null && expiresAt <= nowMillis
         ) {
             resolvedStatus = SubscriptionStatus.EXPIRED
@@ -265,21 +273,121 @@ object PremiumEntitlementManager {
                 .apply()
         }
 
-        val isRestored = prefs.getBoolean(KEY_IS_RESTORED, false) && resolvedStatus == SubscriptionStatus.ACTIVE
+        val isEntitledStatus = resolvedStatus == SubscriptionStatus.ACTIVE ||
+            resolvedStatus == SubscriptionStatus.TRIAL ||
+            resolvedStatus == SubscriptionStatus.GRACE_PERIOD
+        val isRestored = prefs.getBoolean(KEY_IS_RESTORED, false) && isEntitledStatus
 
         val state = SubscriptionState(
             status = resolvedStatus,
             activePlanId = planId,
             startedAtMillis = startedAt,
             renewsOrExpiresAtMillis = expiresAt,
-            autoRenewEnabled = autoRenew && resolvedStatus == SubscriptionStatus.ACTIVE,
+            autoRenewEnabled = autoRenew && isEntitledStatus,
             isRestored = isRestored,
             lastVerifiedAtMillis = nowMillis,
-            verificationErrorMessage = verificationErr
+            verificationErrorMessage = verificationErr,
+            userId = scopedUid,
+            source = source
         )
         _subscriptionStateFlow.value = state
         LocalLlmConfig.syncInternalPremiumFlag(state.isEntitled(nowMillis))
         return state
+    }
+
+    /**
+     * Ensures cached entitlement state belongs strictly to [uid].
+     * Switching accounts or signing out prevents cross-account entitlement leakage.
+     */
+    fun scopeToUser(
+        context: Context,
+        uid: String?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): SubscriptionState {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val currentScopedUid = prefs.getString(KEY_SUBSCRIPTION_USER_ID, null)
+        val normalizedUid = uid?.trim()?.takeIf { it.isNotEmpty() }
+        if (currentScopedUid != normalizedUid) {
+            clearCachedEntitlementKeys(prefs.edit())
+                .apply {
+                    if (normalizedUid != null) putString(KEY_SUBSCRIPTION_USER_ID, normalizedUid)
+                    else remove(KEY_SUBSCRIPTION_USER_ID)
+                }
+                .putString(KEY_SUBSCRIPTION_SOURCE, "server")
+                .apply()
+        }
+        return refreshSubscriptionState(context, nowMillis)
+    }
+
+    fun clearSessionCacheOnSignOut(
+        context: Context,
+        nowMillis: Long = System.currentTimeMillis()
+    ): SubscriptionState {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        clearCachedEntitlementKeys(prefs.edit())
+            .remove(KEY_SUBSCRIPTION_USER_ID)
+            .remove(KEY_SUBSCRIPTION_SOURCE)
+            .apply()
+        return refreshSubscriptionState(context, nowMillis)
+    }
+
+    fun applyServerSubscription(
+        context: Context,
+        record: com.example.firebase.CloudSubscriptionRecord?,
+        uid: String? = record?.userId,
+        nowMillis: Long = System.currentTimeMillis()
+    ): SubscriptionState {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = clearCachedEntitlementKeys(prefs.edit())
+        if (!uid.isNullOrBlank()) {
+            editor.putString(KEY_SUBSCRIPTION_USER_ID, uid)
+        }
+        if (record == null) {
+            editor.putString(KEY_SUBSCRIPTION_STATUS, SubscriptionStatus.FREE.key)
+                .putString(KEY_SUBSCRIPTION_SOURCE, "server")
+                .putBoolean(KEY_PREMIUM_SUBSCRIBED, false)
+                .apply()
+            return refreshSubscriptionState(context, nowMillis)
+        }
+
+        val status = SubscriptionStatus.fromKey(record.status)
+        val entitled = when (status) {
+            SubscriptionStatus.ACTIVE,
+            SubscriptionStatus.TRIAL,
+            SubscriptionStatus.GRACE_PERIOD -> record.expiresAtMillis == null || record.expiresAtMillis > nowMillis
+            SubscriptionStatus.CANCELLED -> record.expiresAtMillis != null && record.expiresAtMillis > nowMillis
+            else -> false
+        }
+        editor.putString(KEY_SUBSCRIPTION_STATUS, status.key)
+            .putBoolean(KEY_PREMIUM_SUBSCRIBED, entitled)
+            .putBoolean(KEY_AUTO_RENEW, record.autoRenewEnabled)
+            .putBoolean(KEY_IS_RESTORED, record.isRestored)
+            .putString(KEY_SUBSCRIPTION_SOURCE, record.source)
+        if (!record.planId.isNullOrBlank()) {
+            editor.putString(KEY_ACTIVE_PLAN_ID, record.planId)
+            editor.putString(KEY_PURCHASE_HISTORY_PLAN, record.planId)
+        }
+        if (record.startedAtMillis != null) {
+            editor.putLong(KEY_STARTED_AT, record.startedAtMillis)
+        }
+        if (record.expiresAtMillis != null) {
+            editor.putLong(KEY_EXPIRES_AT, record.expiresAtMillis)
+        }
+        editor.apply()
+        return refreshSubscriptionState(context, nowMillis)
+    }
+
+    private fun clearCachedEntitlementKeys(editor: android.content.SharedPreferences.Editor): android.content.SharedPreferences.Editor {
+        return editor
+            .remove(KEY_PREMIUM_SUBSCRIBED)
+            .remove(KEY_SUBSCRIPTION_STATUS)
+            .remove(KEY_ACTIVE_PLAN_ID)
+            .remove(KEY_PURCHASE_HISTORY_PLAN)
+            .remove(KEY_STARTED_AT)
+            .remove(KEY_EXPIRES_AT)
+            .remove(KEY_AUTO_RENEW)
+            .remove(KEY_IS_RESTORED)
+            .remove(KEY_VERIFICATION_ERROR)
     }
 
     fun isPremiumActive(context: Context, nowMillis: Long = System.currentTimeMillis()): Boolean {
@@ -437,16 +545,9 @@ object PremiumEntitlementManager {
         nowMillis: Long = System.currentTimeMillis()
     ): SubscriptionState {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .remove(KEY_PREMIUM_SUBSCRIBED)
-            .remove(KEY_SUBSCRIPTION_STATUS)
-            .remove(KEY_ACTIVE_PLAN_ID)
-            .remove(KEY_PURCHASE_HISTORY_PLAN)
-            .remove(KEY_STARTED_AT)
-            .remove(KEY_EXPIRES_AT)
-            .remove(KEY_AUTO_RENEW)
-            .remove(KEY_IS_RESTORED)
-            .remove(KEY_VERIFICATION_ERROR)
+        clearCachedEntitlementKeys(prefs.edit())
+            .remove(KEY_SUBSCRIPTION_USER_ID)
+            .remove(KEY_SUBSCRIPTION_SOURCE)
             .apply()
         return refreshSubscriptionState(context, nowMillis)
     }
@@ -498,10 +599,6 @@ object OnlineMedicineSearchGate {
 
     fun canAccessVoiceSearch(context: Context): Boolean {
         return PremiumEntitlementManager.isEntitled(context, PremiumFeature.AI_VOICE_SEARCH)
-    }
-
-    fun canAccessLocalLlm(context: Context): Boolean {
-        return PremiumEntitlementManager.isEntitled(context, PremiumFeature.LOCAL_LLM)
     }
 
     fun canAccessLiveChatSupport(context: Context): Boolean {

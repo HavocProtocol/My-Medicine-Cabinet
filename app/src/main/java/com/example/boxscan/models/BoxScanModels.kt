@@ -121,7 +121,9 @@ data class OcrSideOutput(
     val sideType: PackageSideType,
     val sideIndex: Int,
     val lines: List<RecognizedLine>,
-    val fullText: String = lines.joinToString("\n") { it.text }
+    val fullText: String = lines.joinToString("\n") { it.text },
+    val structuredCandidates: List<FieldCandidate> = emptyList(),
+    val errorMessage: String? = null
 )
 
 /**
@@ -205,5 +207,6 @@ data class BoxScanResult(
     val ambiguousFields: Set<BoxScanField> = emptySet(),
     val hasDateOrderConflict: Boolean = false,
     val isExpiryPast: Boolean = false,
-    val draft: MedicineDraft
+    val draft: MedicineDraft,
+    val extractionError: String? = null
 )

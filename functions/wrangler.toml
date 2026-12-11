@@ -1,0 +1,22 @@
+name = "hmc-backend-worker"
+main = "src/worker.ts"
+compatibility_date = "2025-03-01"
+workers_dev = true
+
+[vars]
+FIREBASE_PROJECT_ID = "my-medicine-cabinet-eg"
+FIRESTORE_DATABASE_ID = "ai-studio-android-mymedici-96120c47-bea9-46fc-bb55-4e3bd2e1f774"
+
+# Required secrets (configure via Cloudflare Dashboard or `npx wrangler secret put <NAME>`):
+# - FIREBASE_SERVICE_ACCOUNT_JSON   (contents of downloaded Firebase service account JSON key)
+# - FIREBASE_WEB_API_KEY            (Web API Key from Firebase Project Settings)
+# - ADMIN_BOOTSTRAP_SECRET          (one-time secret header x-bootstrap-secret for POST /admin/bootstrap)
+#
+# Optional / feature secrets:
+# - BILLING_WEBHOOK_SECRET          (for POST /webhooks/billing)
+# - TELEGRAM_BOT_TOKEN              (Live Support Telegram Bot Token)
+# - TELEGRAM_SUPPORT_CHAT_ID        (Live Support Telegram Group/Supergroup ID)
+# - TELEGRAM_WEBHOOK_SECRET         (Telegram webhook secret header)
+# - TELEGRAM_AUTHORIZED_USER_IDS    (comma-separated Telegram agent user IDs)
+# - BUG_REPORT_BOT_TOKEN            (Bug Report Telegram Bot Token - must differ from TELEGRAM_BOT_TOKEN)
+# - BUG_REPORT_CHAT_ID              (Bug Report Telegram Group/Supergroup ID - must differ from support chat)

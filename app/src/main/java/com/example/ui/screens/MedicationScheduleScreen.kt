@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
@@ -42,13 +43,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.data.DoseRecord
 import com.example.data.MedicationSchedule
+import com.example.safety.ExpiryService
 import com.example.schedule.DayScheduleSummary
 import com.example.schedule.DoseStatus
 import com.example.schedule.InventorySufficiencyInfo
 import com.example.schedule.MedicationScheduleEngine
 import com.example.schedule.OverlappingTimeSlotGroup
+import com.example.schedule.ScheduleFrequency
 import com.example.schedule.ScheduleStatus
 import com.example.schedule.ScheduledTimeSlot
+import com.example.ui.components.formatScheduleFrequencySummary
 import com.example.ui.viewmodels.ScheduleViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -192,7 +196,9 @@ fun MedicationScheduleScreen(
                     text = {
                         Text(
                             stringResource(R.string.sched_tab_today),
-                            fontWeight = if (selectedTabIndex == 0) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selectedTabIndex == 0) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     modifier = Modifier.testTag("schedule_tab_today")
@@ -203,7 +209,9 @@ fun MedicationScheduleScreen(
                     text = {
                         Text(
                             "${stringResource(R.string.sched_tab_schedules)} (${schedules.count { it.status != ScheduleStatus.DISCONTINUED.key }})",
-                            fontWeight = if (selectedTabIndex == 1) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selectedTabIndex == 1) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     modifier = Modifier.testTag("schedule_tab_routines")
@@ -214,7 +222,9 @@ fun MedicationScheduleScreen(
                     text = {
                         Text(
                             stringResource(R.string.sched_tab_history),
-                            fontWeight = if (selectedTabIndex == 2) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selectedTabIndex == 2) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     modifier = Modifier.testTag("schedule_tab_history")
@@ -238,8 +248,14 @@ fun MedicationScheduleScreen(
                     },
                     onOpenNotificationSettings = {
                         try {
-                            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                }
+                            } else {
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.fromParts("package", context.packageName, null)
+                                }
                             }
                             context.startActivity(intent)
                         } catch (_: Exception) {}
@@ -276,7 +292,7 @@ fun MedicationScheduleScreen(
                                         R.string.sched_expiry_expired_warning,
                                         sched.medicineName,
                                         sched.recordedExpiryDateMillis?.let {
-                                            MedicationScheduleEngine.millisToLocalDateIso(it)
+                                            ExpiryService.formatExpiryMonthYear(it)
                                         } ?: ""
                                     ),
                                     Toast.LENGTH_LONG
@@ -289,6 +305,29 @@ fun MedicationScheduleScreen(
                         replacingSchedule = sched
                         preselectedMedId = null
                         showAddEditDialog = true
+                    },
+                    onLogAsNeeded = { sched ->
+                        viewModel.logAsNeededDose(sched.id) { res ->
+                            res.onSuccess {
+                                Toast.makeText(
+                                    context,
+                                    "${sched.medicineName}: ${context.getString(R.string.sched_as_needed_logged_toast)}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }.onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    err.message ?: context.getString(
+                                        R.string.sched_expiry_expired_warning,
+                                        sched.medicineName,
+                                        sched.recordedExpiryDateMillis?.let {
+                                            ExpiryService.formatExpiryMonthYear(it)
+                                        } ?: ""
+                                    ),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
                     },
                     onRemove = { sched -> schedulePendingDelete = sched }
                 )
@@ -603,27 +642,33 @@ private fun TodayAndCalendarTab(
                         Text(
                             text = stringResource(R.string.sched_calendar_title),
                             fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             TextButton(
                                 onClick = {
                                     val prev = MedicationScheduleEngine.addDaysToIso(selectedDateIso, -7)
                                     calendarAnchorIso = prev
                                     onSelectDate(prev)
                                 },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                                 modifier = Modifier.testTag("calendar_prev_week_btn")
                             ) {
-                                Text(stringResource(R.string.sched_prev_week), fontSize = 12.sp)
+                                Text(stringResource(R.string.sched_prev_week), fontSize = 12.sp, maxLines = 1, softWrap = false)
                             }
                             TextButton(
                                 onClick = {
                                     calendarAnchorIso = todayIso
                                     onSelectDate(todayIso)
                                 },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                                 modifier = Modifier.testTag("calendar_today_btn")
                             ) {
-                                Text(stringResource(R.string.sched_today_btn), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(stringResource(R.string.sched_today_btn), fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
                             TextButton(
                                 onClick = {
@@ -631,9 +676,10 @@ private fun TodayAndCalendarTab(
                                     calendarAnchorIso = next
                                     onSelectDate(next)
                                 },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                                 modifier = Modifier.testTag("calendar_next_week_btn")
                             ) {
-                                Text(stringResource(R.string.sched_next_week), fontSize = 12.sp)
+                                Text(stringResource(R.string.sched_next_week), fontSize = 12.sp, maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -903,38 +949,59 @@ private fun DoseOccurrenceCard(
                     Button(
                         onClick = onMarkTaken,
                         enabled = status != DoseStatus.TAKEN,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 44.dp)
                             .testTag("mark_taken_btn_${dose.id}"),
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.sched_action_taken), fontSize = 12.sp)
+                        Text(
+                            stringResource(R.string.sched_action_taken),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     OutlinedButton(
                         onClick = onMarkSkipped,
                         enabled = status != DoseStatus.SKIPPED,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 44.dp)
                             .testTag("mark_skipped_btn_${dose.id}"),
                         shape = RoundedCornerShape(10.dp)
                     ) {
-                        Text(stringResource(R.string.sched_action_skipped), fontSize = 12.sp)
+                        Text(
+                            stringResource(R.string.sched_action_skipped),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     if (status == DoseStatus.PENDING) {
                         OutlinedButton(
                             onClick = onSnooze,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 44.dp)
                                 .testTag("snooze_btn_${dose.id}"),
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Icon(Icons.Default.Snooze, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text(stringResource(R.string.sched_action_remind_later), fontSize = 12.sp)
+                            Text(
+                                stringResource(R.string.sched_action_remind_later),
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -950,6 +1017,7 @@ private fun RoutinesTab(
     onPause: (MedicationSchedule) -> Unit,
     onResume: (MedicationSchedule) -> Unit,
     onReplace: (MedicationSchedule) -> Unit,
+    onLogAsNeeded: (MedicationSchedule) -> Unit,
     onRemove: (MedicationSchedule) -> Unit
 ) {
     if (schedules.isEmpty()) {
@@ -993,9 +1061,11 @@ private fun RoutinesTab(
     ) {
         items(schedules, key = { it.id }) { sched ->
             val status = ScheduleStatus.fromKey(sched.status)
+            val frequency = ScheduleFrequency.fromKey(sched.frequencyType)
+            val isAsNeeded = frequency == ScheduleFrequency.AS_NEEDED
             val slots = ScheduledTimeSlot.decodeList(sched.doseTimesJson)
-            val expIso = sched.recordedExpiryDateMillis?.let {
-                MedicationScheduleEngine.millisToLocalDateIso(it)
+            val expDisplay = sched.recordedExpiryDateMillis?.let {
+                ExpiryService.formatExpiryMonthYear(it)
             } ?: "-"
 
             val (statusBg, statusFg, statusLabel) = when (status) {
@@ -1022,6 +1092,9 @@ private fun RoutinesTab(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val unitCtx = LocalContext.current
+                    val freqSummary = formatScheduleFrequencySummary(unitCtx, sched)
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1036,17 +1109,24 @@ private fun RoutinesTab(
                                     }
                                 },
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp
+                                fontSize = 16.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            val ctx = LocalContext.current
-                            val localForm = sched.formulation?.let { getLocalizedForm(it, ctx) } ?: ""
-                            val localRoute = sched.routeOfAdministration?.let { getLocalizedRoute(it, ctx) } ?: ""
-                            Text(
-                                text = listOf(localForm, localRoute).filter { it.isNotBlank() }.joinToString(" • "),
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            val localForm = sched.formulation?.let { getLocalizedForm(it, unitCtx) } ?: ""
+                            val localRoute = sched.routeOfAdministration?.let { getLocalizedRoute(it, unitCtx) } ?: ""
+                            val subMeta = listOf(localForm, localRoute).filter { it.isNotBlank() }.joinToString(" • ")
+                            if (subMeta.isNotBlank()) {
+                                Text(
+                                    text = subMeta,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
@@ -1057,23 +1137,57 @@ private fun RoutinesTab(
                                 text = statusLabel,
                                 color = statusFg,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
                             )
                         }
                     }
 
-                    val unitCtx = LocalContext.current
-                    Text(
-                        text = slots.joinToString(" • ") { slot ->
-                            "${slot.timeHm} (${formatAmount(slot.dosage)} ${getLocalizedUnit(sched.dosageUnit, unitCtx)})"
-                        },
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    // Frequency summary badge
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Repeat,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = freqSummary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+
+                    if (isAsNeeded || slots.isEmpty()) {
+                        Text(
+                            text = "${formatAmount(sched.defaultDosage)} ${getLocalizedUnit(sched.dosageUnit, unitCtx)}",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        Text(
+                            text = slots.joinToString(" • ") { slot ->
+                                "${slot.timeHm} (${formatAmount(slot.dosage)} ${getLocalizedUnit(sched.dosageUnit, unitCtx)})"
+                            },
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
 
                     Text(
-                        text = "${sched.startDateIso} → ${sched.endDateIso ?: "∞"} | ${stringResource(R.string.expiry_date)}: $expIso",
+                        text = "${sched.startDateIso} → ${sched.endDateIso ?: "∞"} | ${stringResource(R.string.expiry_date)}: $expDisplay",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1095,7 +1209,7 @@ private fun RoutinesTab(
                                 text = stringResource(
                                     R.string.sched_expired_suspended_body,
                                     sched.medicineName,
-                                    expIso
+                                    expDisplay
                                 ),
                                 color = Color(0xFF991B1B),
                                 fontSize = 12.sp,
@@ -1104,48 +1218,98 @@ private fun RoutinesTab(
                         }
                     }
 
+                    if (isAsNeeded && status == ScheduleStatus.ACTIVE) {
+                        Button(
+                            onClick = { onLogAsNeeded(sched) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("log_as_needed_btn_${sched.id}"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                stringResource(R.string.sched_log_as_needed_dose_btn),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (status == ScheduleStatus.BLOCKED_EXPIRED) {
                             Button(
                                 onClick = { onReplace(sched) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                 modifier = Modifier
                                     .weight(1.4f)
+                                    .heightIn(min = 44.dp)
                                     .testTag("replace_schedule_btn_${sched.id}")
                             ) {
                                 Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text(stringResource(R.string.sched_action_replace), fontSize = 12.sp)
+                                Text(
+                                    stringResource(R.string.sched_action_replace),
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         } else if (status == ScheduleStatus.ACTIVE) {
                             OutlinedButton(
                                 onClick = { onPause(sched) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                 modifier = Modifier
                                     .weight(1f)
+                                    .heightIn(min = 44.dp)
                                     .testTag("pause_schedule_btn_${sched.id}")
                             ) {
-                                Text(stringResource(R.string.sched_action_pause), fontSize = 12.sp)
+                                Text(
+                                    stringResource(R.string.sched_action_pause),
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         } else if (status == ScheduleStatus.PAUSED) {
                             Button(
                                 onClick = { onResume(sched) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                 modifier = Modifier
                                     .weight(1f)
+                                    .heightIn(min = 44.dp)
                                     .testTag("resume_schedule_btn_${sched.id}")
                             ) {
-                                Text(stringResource(R.string.sched_action_resume), fontSize = 12.sp)
+                                Text(
+                                    stringResource(R.string.sched_action_resume),
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
 
                         OutlinedButton(
                             onClick = { onEdit(sched) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 44.dp)
                                 .testTag("edit_schedule_btn_${sched.id}")
                         ) {
-                            Text(stringResource(R.string.sched_action_edit), fontSize = 12.sp)
+                            Text(
+                                stringResource(R.string.sched_action_edit),
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
 
                         IconButton(

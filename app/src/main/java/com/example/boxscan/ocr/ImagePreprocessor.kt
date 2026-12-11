@@ -13,7 +13,6 @@ import com.example.boxscan.models.NormalizedRect
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /**
  * Result of preprocessing a captured package side image.
@@ -109,6 +108,16 @@ object ImagePreprocessor {
             )
             else -> rect
         }
+    }
+
+    /**
+     * Decodes a file, fixes EXIF orientation, and scales longest edge to <= [maxEdge] pixels.
+     * Used for preprocessing, OCR, and EXIF-upright thumbnail/review previews.
+     */
+    fun decodeUprightBitmap(sourcePath: String, maxEdge: Int = TARGET_MAX_EDGE): Bitmap? {
+        val file = File(sourcePath)
+        if (!file.exists()) return null
+        return decodeAndOrientBitmap(file, maxEdge)
     }
 
     private fun decodeAndOrientBitmap(file: File, maxEdge: Int): Bitmap? {

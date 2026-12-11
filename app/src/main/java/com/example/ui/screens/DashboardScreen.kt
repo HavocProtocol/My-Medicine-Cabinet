@@ -54,10 +54,10 @@ import com.example.data.Medicine
 import com.example.safety.ExpiryService
 import com.example.safety.MedicineExpirationStatus
 import com.example.services.LocalLlmConfig
+import com.example.ui.components.formatMedicineFrequencySummary
 import com.example.ui.theme.LocalOnThemeChanged
 import com.example.ui.theme.LocalThemeMode
 import com.example.ui.viewmodels.AppViewModel
-import java.text.SimpleDateFormat
 import java.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -76,9 +76,15 @@ fun DashboardScreen(
     onTutorial: () -> Unit,
     onNavigateToPremium: () -> Unit = {},
     onNavigateToHelpCenter: () -> Unit = {},
+    onNavigateToBugReport: () -> Unit = {},
     onMedicineClick: (Int) -> Unit = {},
     onRefillNeeded: () -> Unit = {},
     onOneTimeMedications: () -> Unit = {},
+    authSession: com.example.firebase.FirebaseAccountSessionState = com.example.firebase.FirebaseAccountSessionState.Unauthenticated,
+    remoteBannerMessage: String? = null,
+    onNavigateToAuth: () -> Unit = {},
+    onNavigateToAccount: () -> Unit = {},
+    onNavigateToAdminDashboard: () -> Unit = {},
     viewModel: AppViewModel = viewModel()
 ) {
     val allMedicines by viewModel.allMedicines.collectAsState()
@@ -111,7 +117,6 @@ fun DashboardScreen(
     val unavailableMessage = stringResource(R.string.feature_unavailable)
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    val dateFormatter = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
 
     val itemsByMedicineId = remember(availableItems, expired) {
         (availableItems + expired).groupBy { it.medicineId }
@@ -132,6 +137,7 @@ fun DashboardScreen(
     val currentThemeMode = LocalThemeMode.current
     val onThemeChanged = LocalOnThemeChanged.current
     BackHandler(enabled = menuExpanded) { menuExpanded = false }
+    val authUser = authSession as? com.example.firebase.FirebaseAccountSessionState.Authenticated
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -223,6 +229,30 @@ fun DashboardScreen(
                     }
                 }
             }
+
+        if (!remoteBannerMessage.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth().testTag("dashboard_remote_announcement_banner"),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                    Text(
+                        text = remoteBannerMessage,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
 
         Spacer(modifier = Modifier.height(18.dp))
 
@@ -575,7 +605,6 @@ fun DashboardScreen(
                         expiryDate = minExpiryDate,
                         nowTime = currentTimeMillis,
                         warningDays = expiryWarningDays,
-                        dateFormatter = dateFormatter,
                         onClick = { onMedicineClick(med.id) }
                     )
                 }
@@ -743,6 +772,121 @@ fun DashboardScreen(
                 }
 
                 Spacer(modifier = Modifier.height(20.dp))
+
+                // 0. ACCOUNT & CONDITIONAL ADMIN CONSOLE
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            menuExpanded = false
+                            if (authUser != null) onNavigateToAccount() else onNavigateToAuth()
+                        }
+                        .testTag("menu_account_card"),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Outlined.AccountCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = authUser?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(R.string.account_profile_title),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = authUser?.email ?: stringResource(R.string.account_open_auth_btn),
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowForwardIos,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+
+                if (authUser?.isAdmin == true) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                menuExpanded = false
+                                if (authUser.requiresPermanentEmailBinding) {
+                                    onNavigateToAuth()
+                                } else {
+                                    onNavigateToAdminDashboard()
+                                }
+                            }
+                            .testTag("menu_admin_dashboard_card"),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.AdminPanelSettings,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.admin_dashboard_title),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = authUser.role.displayLabel,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowForwardIos,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
 
                 // 1. NOTIFICATIONS & SETTINGS (relocated inside menu)
                 Row(
@@ -1014,7 +1158,7 @@ fun DashboardScreen(
                             modifier = Modifier.padding(horizontal = 16.dp)
                         )
 
-                        // AI-Powered Online Medicine Search & Local LLM (Premium Feature)
+                        // AI-Powered Online Medicine Search (Premium Feature)
                         ModernMenuItemRow(
                             icon = if (isPremiumSubscribed) Icons.Outlined.AutoAwesome else Icons.Outlined.Lock,
                             iconTint = MaterialTheme.colorScheme.primary,
@@ -1026,78 +1170,28 @@ fun DashboardScreen(
                                 onAISearch()
                             }
                         )
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.15f),
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        )
+
+                        // Online Help Center & Live Chat (Premium Feature)
+                        ModernMenuItemRow(
+                            icon = if (isPremiumSubscribed) Icons.Default.SupportAgent else Icons.Outlined.Lock,
+                            iconTint = MaterialTheme.colorScheme.primary,
+                            title = stringResource(R.string.menu_help_center_live_chat),
+                            badgeText = if (isPremiumSubscribed) badgePro else badgeProLocked,
+                            enabled = true,
+                            modifier = Modifier.testTag("menu_live_chat_box"),
+                            onClick = {
+                                menuExpanded = false
+                                onNavigateToHelpCenter()
+                            }
+                        )
                     }
                 }
 
                 Spacer(modifier = Modifier.height(20.dp))
-
-                // Menu Page: 1. Online Help Center & Live Chat Promotional Box (Top)
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            menuExpanded = false
-                            onNavigateToHelpCenter()
-                        }
-                        .testTag("menu_live_chat_box"),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.SupportAgent,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(30.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = stringResource(R.string.menu_help_center_live_chat),
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 15.sp,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                                Text(
-                                    text = stringResource(R.string.settings_help_center_desc),
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
-                                )
-                            }
-                        }
-                        Button(
-                            onClick = {
-                                menuExpanded = false
-                                onNavigateToHelpCenter()
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("menu_open_live_chat_button")
-                        ) {
-                            Text(
-                                text = stringResource(R.string.settings_open_help_center_btn),
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
 
                 // Menu Page: 2. Dedicated Premium Subscription Box (Below Online Help Center & Live Chat)
                 Card(
@@ -1228,6 +1322,66 @@ fun DashboardScreen(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // 5. REPORT A BUG / TECHNICAL ISSUE (الإبلاغ عن مشكلة)
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            menuExpanded = false
+                            onNavigateToBugReport()
+                        }
+                        .testTag("menu_report_bug_card"),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Outlined.BugReport,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.report_a_bug_title),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.report_a_bug_subtitle),
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowForwardIos,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(30.dp))
             }
         }
@@ -1242,10 +1396,11 @@ private fun ModernMenuItemRow(
     title: String,
     badgeText: String? = null,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -1587,7 +1742,6 @@ fun MedicinePreviewCard(
     expiryDate: Long?,
     nowTime: Long,
     warningDays: Int = ExpiryService.DEFAULT_WARNING_DAYS,
-    dateFormatter: SimpleDateFormat,
     onClick: () -> Unit
 ) {
     val expStatus = expiryDate?.let { ExpiryService.evaluateExpirationStatusMillis(nowTime, it, warningDays) }
@@ -1646,6 +1800,9 @@ fun MedicinePreviewCard(
 
             Spacer(modifier = Modifier.width(12.dp))
 
+            val context = LocalContext.current
+            val frequencySummary = formatMedicineFrequencySummary(context, medicine)
+
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = medicine.tradeName,
@@ -1660,6 +1817,16 @@ fun MedicinePreviewCard(
                         text = medicine.scientificName,
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!frequencySummary.isNullOrBlank()) {
+                    Text(
+                        text = frequencySummary,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1685,7 +1852,7 @@ fun MedicinePreviewCard(
                 if (expiryDate != null) {
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = dateFormatter.format(Date(expiryDate)),
+                        text = ExpiryService.formatExpiryMonthYear(expiryDate),
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                     )

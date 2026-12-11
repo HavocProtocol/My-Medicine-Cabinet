@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -25,9 +26,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.safety.ExpiryService
 import com.example.safety.MedicineExpirationStatus
+import com.example.ui.components.formatMedicineFrequencySummary
 import com.example.ui.viewmodels.AppViewModel
-import java.text.SimpleDateFormat
-import java.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,7 +72,7 @@ fun MedicineListScreen(
         else -> stringResource(R.string.total_medicines)
     }
 
-    val dateFormatter = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
+    val context = LocalContext.current
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -83,7 +83,15 @@ fun MedicineListScreen(
                     titleContentColor = MaterialTheme.colorScheme.onSurface,
                     navigationIconContentColor = MaterialTheme.colorScheme.onSurface
                 ),
-                title = { Text(title, fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+                title = {
+                    Text(
+                        text = title,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
@@ -199,6 +207,17 @@ fun MedicineListScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                formatMedicineFrequencySummary(context, medicine)?.let { freqLabel ->
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = freqLabel,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
 
                             Spacer(modifier = Modifier.width(8.dp))
@@ -214,15 +233,17 @@ fun MedicineListScreen(
                                         text = badgeText,
                                         color = badgeColor,
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 11.sp
+                                        fontSize = 11.sp,
+                                        maxLines = 1
                                     )
                                 }
                                 if (minExpiryDate != null) {
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        dateFormatter.format(Date(minExpiryDate)),
+                                        ExpiryService.formatExpiryMonthYear(minExpiryDate),
                                         fontSize = 11.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                        maxLines = 1
                                     )
                                 }
                             }

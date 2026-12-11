@@ -33,7 +33,10 @@ data class Medicine(
     val refillClassification: String = MedicationRefillClassification.ONE_TIME.key,
     val prescribedDosage: String? = null,
     val administrationRoute: String? = null,
-    val expirationStatus: String = "ACTIVE"
+    val expirationStatus: String = "ACTIVE",
+    val dosageFrequencyType: String? = null,
+    val dosageIntervalValue: Int? = null,
+    val dosageDaysMask: String? = null
 )
 
 @Entity(tableName = "inventory_items",
@@ -141,9 +144,10 @@ data class MedicationSchedule(
     val userNotes: String? = null,
     val startDateIso: String,
     val endDateIso: String? = null,
-    val frequencyType: String, // DAILY, SELECTED_DAYS, INTERVAL_DAYS, CUSTOM_REPEAT
+    val frequencyType: String, // EVERY_X_HOURS, DAILY, INTERVAL_DAYS, WEEKLY, SELECTED_DAYS, AS_NEEDED, CUSTOM_REPEAT
     val selectedDaysMask: String? = null, // e.g., "1,2,3,4,5,6,7" (1=Mon..7=Sun)
-    val intervalDays: Int? = null, // e.g., every N days
+    val intervalDays: Int? = null, // e.g., every N days (or weeks*7 for WEEKLY)
+    val intervalHours: Int? = null, // e.g., every N hours for EVERY_X_HOURS
     val doseTimesJson: String, // JSON array of ScheduledTimeSlot
     val remindersEnabled: Boolean = true,
     val status: String = "ACTIVE", // ACTIVE, PAUSED, COMPLETED, BLOCKED_EXPIRED, DISCONTINUED

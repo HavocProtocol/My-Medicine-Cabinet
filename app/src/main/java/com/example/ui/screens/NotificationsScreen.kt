@@ -17,9 +17,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
+import com.example.safety.ExpiryService
 import com.example.ui.viewmodels.AppViewModel
 import java.text.SimpleDateFormat
 import java.util.*
@@ -43,7 +45,14 @@ fun NotificationsScreen(
                     navigationIconContentColor = MaterialTheme.colorScheme.onSurface,
                     actionIconContentColor = MaterialTheme.colorScheme.onSurface
                 ),
-                title = { Text(stringResource(R.string.notifications_title), fontWeight = FontWeight.Bold) },
+                title = {
+                    Text(
+                        stringResource(R.string.notifications_title),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -127,6 +136,12 @@ fun NotificationsScreen(
                                             text = "${stringResource(R.string.medicine_label)} ${alertWithMed.tradeName}",
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = contentColor
+                                        )
+                                        Text(
+                                            text = "${stringResource(R.string.expiry_date)}: ${ExpiryService.formatExpiryMonthYear(alertWithMed.expiryDate)}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = contentColor.copy(alpha = 0.85f)
                                         )
                                         Text(
                                             text = "${stringResource(R.string.date_label)} ${dateFormatter.format(Date(alertWithMed.alert.triggerDate))}",

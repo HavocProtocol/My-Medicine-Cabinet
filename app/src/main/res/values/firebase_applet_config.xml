@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-mymedici-96120c47-bea9-46fc-bb55-4e3bd2e1f774</string>
+    <string name="recaptcha_site_key" translatable="false">6Le5UiEuAAAAAFwLfdDulDyTHZK0OISu9cpGVU1I</string>
+</resources>

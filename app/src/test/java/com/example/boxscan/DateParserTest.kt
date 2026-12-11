@@ -14,22 +14,26 @@ class DateParserTest {
     private val parser = DateParser(referenceDate = fixedNow)
 
     @Test
-    fun parsesMonthYearFormatsAndNormalizesExpiryToLastDayOfMonth() {
-        // Non-leap February
+    fun parsesMonthYearFormatsAndNormalizesExpiryToFirstDayOfMonth() {
+        // Non-leap February -> 02/2027, normalized to 1st of month
         val feb2027 = parser.parseDate("02/2027", isExpiry = true)
         assertNotNull(feb2027)
-        assertEquals("2027-02-28", feb2027!!.isoDate)
+        assertEquals("2027-02-01", feb2027!!.isoDate)
+        assertEquals("02/2027", feb2027.monthYearText)
+        assertEquals("02/2027", feb2027.displayText)
         assertTrue(feb2027.isMonthOnly)
 
-        // Leap year February
+        // Leap year February -> 02/2028, normalized to 1st of month
         val feb2028 = parser.parseDate("02/2028", isExpiry = true)
         assertNotNull(feb2028)
-        assertEquals("2028-02-29", feb2028!!.isoDate)
+        assertEquals("2028-02-01", feb2028!!.isoDate)
+        assertEquals("02/2028", feb2028.monthYearText)
 
-        // 2-digit year MM-YY: 01/26 -> 2026-01-31 (not 2026-01-01)
+        // 2-digit year MM-YY: 01/26 -> 01/2026 (2026-01-01)
         val jan26 = parser.parseDate("01/26", isExpiry = true)
         assertNotNull(jan26)
-        assertEquals("2026-01-31", jan26!!.isoDate)
+        assertEquals("2026-01-01", jan26!!.isoDate)
+        assertEquals("01/2026", jan26.monthYearText)
 
         // Manufacturing date with month-only normalizes to first day of month
         val mfgJan26 = parser.parseDate("01/2025", isExpiry = false)
@@ -38,37 +42,40 @@ class DateParserTest {
     }
 
     @Test
-    fun parsesFullDayMonthYearAndIsoFormats() {
+    fun parsesFullDayMonthYearAndIsoFormatsAsMonthYearForExpiry() {
         val dmy = parser.parseDate("15/08/2027", isExpiry = true)
         assertNotNull(dmy)
-        assertEquals("2027-08-15", dmy!!.isoDate)
+        assertEquals("2027-08-01", dmy!!.isoDate)
+        assertEquals("08/2027", dmy.monthYearText)
 
         val ymd = parser.parseDate("2028/11/30", isExpiry = true)
         assertNotNull(ymd)
-        assertEquals("2028-11-30", ymd!!.isoDate)
+        assertEquals("2028-11-01", ymd!!.isoDate)
+        assertEquals("11/2028", ymd.monthYearText)
 
         val ym = parser.parseDate("2027-09", isExpiry = true)
         assertNotNull(ym)
-        assertEquals("2027-09-30", ym!!.isoDate)
+        assertEquals("2027-09-01", ym!!.isoDate)
+        assertEquals("09/2027", ym.monthYearText)
     }
 
     @Test
     fun parsesEnglishAndArabicMonthNames() {
         val eng = parser.parseDate("AUG 2027", isExpiry = true)
         assertNotNull(eng)
-        assertEquals("2027-08-31", eng!!.isoDate)
+        assertEquals("08/2027", eng!!.monthYearText)
 
         val engShort = parser.parseDate("DEC-28", isExpiry = true)
         assertNotNull(engShort)
-        assertEquals("2028-12-31", engShort!!.isoDate)
+        assertEquals("12/2028", engShort!!.monthYearText)
 
         val araGregorian = parser.parseDate("أغسطس ٢٠٢٧", isExpiry = true)
         assertNotNull(araGregorian)
-        assertEquals("2027-08-31", araGregorian!!.isoDate)
+        assertEquals("08/2027", araGregorian!!.monthYearText)
 
         val araLevantine = parser.parseDate("كانون الأول 2027", isExpiry = true)
         assertNotNull(araLevantine)
-        assertEquals("2027-12-31", araLevantine!!.isoDate)
+        assertEquals("12/2027", araLevantine!!.monthYearText)
     }
 
     @Test

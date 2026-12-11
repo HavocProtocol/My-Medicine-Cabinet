@@ -75,8 +75,10 @@ class MultiSideMerger(
             ?: alternatives[BoxScanField.MANUFACTURING_DATE]?.firstOrNull()
 
         if (expCandidate != null && mfgCandidate != null) {
-            val expDate = runCatching { LocalDate.parse(expCandidate.normalizedValue) }.getOrNull()
+            val expDate = ExpiryService.parseExpiryMonthYear(expCandidate.normalizedValue)?.atDay(1)
+                ?: runCatching { LocalDate.parse(expCandidate.normalizedValue) }.getOrNull()
             val mfgDate = runCatching { LocalDate.parse(mfgCandidate.normalizedValue) }.getOrNull()
+                ?: ExpiryService.parseExpiryMonthYear(mfgCandidate.normalizedValue)?.atDay(1)
             if (expDate != null && mfgDate != null && !mfgDate.isBefore(expDate)) {
                 hasDateOrderConflict = true
                 // Penalize both conflicting candidates and remove them from auto-selected bestCandidates
@@ -102,14 +104,16 @@ class MultiSideMerger(
 
         val selectedExpiry = selectedValue(BoxScanField.EXPIRY_DATE)
         val expiryLocalDate = selectedExpiry?.normalizedValue?.let {
-            runCatching { LocalDate.parse(it) }.getOrNull()
+            ExpiryService.parseExpiryMonthYear(it)?.atDay(1)
+                ?: runCatching { LocalDate.parse(it) }.getOrNull()
         }
         val isExpiryPast = if (expiryLocalDate != null) {
             ExpiryService.classify(referenceDate, expiryLocalDate) == ExpiryStatus.EXPIRED
         } else {
             // Also check if top alternative expiry is in the past so the user sees the warning immediately
             val topAltExpiry = alternatives[BoxScanField.EXPIRY_DATE]?.firstOrNull()?.normalizedValue?.let {
-                runCatching { LocalDate.parse(it) }.getOrNull()
+                ExpiryService.parseExpiryMonthYear(it)?.atDay(1)
+                    ?: runCatching { LocalDate.parse(it) }.getOrNull()
             }
             topAltExpiry != null && ExpiryService.classify(referenceDate, topAltExpiry) == ExpiryStatus.EXPIRED
         }

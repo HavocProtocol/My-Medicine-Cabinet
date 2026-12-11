@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -27,19 +28,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.BuildConfig
 import com.example.R
 import com.example.services.LocalLlmConfig
 import com.example.services.OnlineMedicineSearchGate
 import com.example.services.PremiumAccessRequiredException
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import java.net.URLEncoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import java.util.*
 import java.util.concurrent.TimeUnit
@@ -48,6 +51,10 @@ private val medInfoOkHttpClient = OkHttpClient.Builder()
     .connectTimeout(30, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
     .build()
+
+private val medInfoGeminiModel by lazy {
+    Firebase.ai.generativeModel("gemini-3.8-flash")
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,8 +89,7 @@ fun MedInfoScreen(
             isSearchingOnline = true
             searchErrorMessage = null
             try {
-                val locale = Locale.getDefault()
-                val langName = locale.displayLanguage.ifBlank { "English" }
+                val langName = getActiveAppLanguageDisplayName(context)
                 val (summary, sources) = queryMedicineOnline(medicineName, scientificName, langName, context)
                 onlineSummary = summary
                 onlineSources = sources
@@ -561,8 +567,8 @@ fun MedInfoScreen(
                                         isAskingQuestion = true
                                         answer = null
                                         try {
-                                            val langName = Locale.getDefault().displayLanguage.ifBlank { "English" }
-                                            val prompt = "Regarding the medication '$medicineName' ($scientificName), please answer this user question concisely and accurately in $langName: $question"
+                                            val langName = getActiveAppLanguageDisplayName(context)
+                                            val prompt = "Regarding the medication '$medicineName' ($scientificName), please answer this user question concisely and accurately in $langName only (do not mix languages): $question"
                                             val (reply, _) = queryMedicineOnline(medicineName, scientificName, langName, context, promptOverride = prompt)
                                             answer = reply
                                         } catch (e: Exception) {
@@ -626,7 +632,6 @@ suspend fun queryMedicineOnline(
     // Enforce backend/service-layer premium check so UI state alone cannot bypass it
     OnlineMedicineSearchGate.requirePremiumAccess(LocalLlmConfig.isPremiumSubscribed(context))
 
-    val apiKey = BuildConfig.GEMINI_API_KEY
     val defaultPrompt = """
         Search online for verified medical and pharmacological information about the medicine: "$medicineName" (Scientific / active ingredient: "$scientificName").
         Provide a concise, easy-to-read summary for a home medicine cabinet user in $userLanguage.
@@ -641,69 +646,29 @@ suspend fun queryMedicineOnline(
 
     val prompt = promptOverride ?: defaultPrompt
 
-    if (apiKey.isNotBlank()) {
-        try {
-            val jsonObj = JSONObject().apply {
-                put("contents", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("parts", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("text", prompt)
-                            })
-                        })
-                    })
-                })
-                put("tools", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("googleSearch", JSONObject())
-                    })
-                })
-            }
-
-            val requestBody = jsonObj.toString().toRequestBody("application/json".toMediaType())
-            val request = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
-                .post(requestBody)
-                .build()
-
-            val response = medInfoOkHttpClient.newCall(request).execute()
-            val responseBody = response.body?.string()
-
-            if (response.isSuccessful && responseBody != null) {
-                val json = JSONObject(responseBody)
-                val candidates = json.optJSONArray("candidates")
-                val content = candidates?.optJSONObject(0)?.optJSONObject("content")
-                val parts = content?.optJSONArray("parts")
-                val text = parts?.optJSONObject(0)?.optString("text")
-
-                val sources = mutableListOf<Pair<String, String>>()
-                val groundingMetadata = candidates?.optJSONObject(0)?.optJSONObject("groundingMetadata")
-                val searchChunks = groundingMetadata?.optJSONArray("groundingChunks")
-                if (searchChunks != null) {
-                    for (i in 0 until searchChunks.length()) {
-                        val chunk = searchChunks.optJSONObject(i)
-                        val web = chunk?.optJSONObject("web")
-                        if (web != null) {
-                            val title = web.optString("title")
-                            val uri = web.optString("uri")
-                            if (uri.isNotBlank()) {
-                                sources.add(title to uri)
-                            }
-                        }
-                    }
-                }
-
-                if (!text.isNullOrBlank()) {
-                    return@withContext (text to sources)
-                }
-            }
-        } catch (_: Exception) {
-            // Fall through to real online encyclopedia / clinical summary
+    try {
+        val response = withTimeout(60_000L) {
+            medInfoGeminiModel.generateContent(prompt)
         }
+        val text = response.text?.trim()
+        if (!text.isNullOrBlank()) {
+            val encodedMed = URLEncoder.encode("$medicineName $scientificName".trim(), "UTF-8")
+            val sources = listOf(
+                "$medicineName ($scientificName) — Drugs.com" to "https://www.drugs.com/search.php?searchterm=$encodedMed",
+                "$scientificName — MedlinePlus Drug Information" to "https://medlineplus.gov/druginfo/meds/"
+            )
+            return@withContext (text to sources)
+        }
+    } catch (e: TimeoutCancellationException) {
+        // Fall through to online encyclopedia / clinical summary
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // Fall through to online encyclopedia / clinical summary
     }
 
-    // Direct online search fallback via Wikipedia medical encyclopedia API
-    val onlineWikiResult = fetchOnlineWikipediaSummary(medicineName, scientificName)
+    // Direct online search fallback via Wikipedia medical encyclopedia API in the active language only
+    val onlineWikiResult = fetchOnlineWikipediaSummary(medicineName, scientificName, context)
     if (onlineWikiResult != null) {
         val (wikiTitle, wikiExtract, wikiUrl) = onlineWikiResult
         val clinicalGuide = buildDefaultMedicineSummary(medicineName, scientificName, context)
@@ -717,54 +682,84 @@ suspend fun queryMedicineOnline(
         return@withContext (combinedText to sources)
     }
 
-    // High quality structured fallback
+    // High quality structured fallback in the active app language
     val fallbackText = buildDefaultMedicineSummary(medicineName, scientificName, context)
     return@withContext (fallbackText to emptyList())
 }
 
-private fun fetchOnlineWikipediaSummary(medicineName: String, scientificName: String): Triple<String, String, String>? {
-    val langCode = Locale.getDefault().language
+internal fun getActiveAppLanguageCode(context: Context): String {
+    val appCompatTag = try {
+        AppCompatDelegate.getApplicationLocales().toLanguageTags()
+    } catch (_: Exception) {
+        ""
+    }
+    val rawLang = if (appCompatTag.isNotBlank()) {
+        appCompatTag
+    } else {
+        context.resources.configuration.locales[0]?.language ?: Locale.getDefault().language
+    }.lowercase(Locale.ROOT)
+
+    return when {
+        rawLang.startsWith("ar") -> "ar"
+        rawLang.startsWith("fr") -> "fr"
+        rawLang.startsWith("de") -> "de"
+        else -> "en"
+    }
+}
+
+internal fun getActiveAppLanguageDisplayName(context: Context): String {
+    return when (getActiveAppLanguageCode(context)) {
+        "ar" -> "Arabic"
+        "fr" -> "French"
+        "de" -> "German"
+        else -> "English"
+    }
+}
+
+private fun fetchOnlineWikipediaSummary(
+    medicineName: String,
+    scientificName: String,
+    context: Context
+): Triple<String, String, String>? {
+    val langCode = getActiveAppLanguageCode(context)
     val searchTerms = listOfNotNull(
         scientificName.trim().takeIf { it.isNotBlank() },
         medicineName.trim().takeIf { it.isNotBlank() }
     )
-    val langs = listOf(langCode, "en").distinct()
 
-    for (lang in langs) {
-        for (term in searchTerms) {
-            try {
-                val encodedTerm = java.net.URLEncoder.encode(term, "UTF-8")
-                val url = "https://$lang.wikipedia.org/api/rest_v1/page/summary/$encodedTerm"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "MedicineCabinetApp/1.0 (Android)")
-                    .build()
-                val response = medInfoOkHttpClient.newCall(request).execute()
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: continue
-                    val json = JSONObject(body)
-                    val type = json.optString("type")
-                    if (type != "disambiguation") {
-                        val title = json.optString("title")
-                        val extract = json.optString("extract")
-                        val desktopUrl = json.optJSONObject("content_urls")
-                            ?.optJSONObject("desktop")
-                            ?.optString("page") ?: "https://$lang.wikipedia.org/wiki/$encodedTerm"
-                        if (extract.isNotBlank()) {
-                            return Triple(title, extract, desktopUrl)
-                        }
+    for (term in searchTerms) {
+        try {
+            val encodedTerm = java.net.URLEncoder.encode(term, "UTF-8")
+            val url = "https://$langCode.wikipedia.org/api/rest_v1/page/summary/$encodedTerm"
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "MedicineCabinetApp/1.0 (Android)")
+                .build()
+            val response = medInfoOkHttpClient.newCall(request).execute()
+            if (response.isSuccessful) {
+                val body = response.body?.string() ?: continue
+                val json = JSONObject(body)
+                val type = json.optString("type")
+                if (type != "disambiguation") {
+                    val title = json.optString("title")
+                    val extract = json.optString("extract")
+                    val desktopUrl = json.optJSONObject("content_urls")
+                        ?.optJSONObject("desktop")
+                        ?.optString("page") ?: "https://$langCode.wikipedia.org/wiki/$encodedTerm"
+                    if (extract.isNotBlank()) {
+                        return Triple(title, extract, desktopUrl)
                     }
                 }
-            } catch (_: Exception) {
-                // Continue trying next term/lang
             }
+        } catch (_: Exception) {
+            // Continue trying next term
         }
     }
     return null
 }
 
-private fun buildDefaultMedicineSummary(medicineName: String, scientificName: String, context: Context): String {
-    val lang = Locale.getDefault().language
+internal fun buildDefaultMedicineSummary(medicineName: String, scientificName: String, context: Context): String {
+    val lang = getActiveAppLanguageCode(context)
     val sci = scientificName.ifBlank { medicineName }
     return when (lang) {
         "ar" -> """

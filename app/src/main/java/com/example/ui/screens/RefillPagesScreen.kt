@@ -32,6 +32,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.safety.ExpiryService
 import com.example.safety.MedicationRefillEvaluator
+import com.example.ui.components.formatMedicineFrequencySummary
 import com.example.ui.viewmodels.AppViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,12 +64,16 @@ fun RefillNeededScreen(
                         Text(
                             text = stringResource(R.string.refill_needed_title),
                             fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp
+                            fontSize = 18.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = stringResource(R.string.refill_needed_subtitle),
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -136,7 +141,9 @@ fun RefillNeededScreen(
             onDismiss = { refillTarget = null },
             onConfirmRefill = { newQuantity ->
                 val item = target.primaryInventoryItem
-                val expMillis = item?.expiryDate ?: (System.currentTimeMillis() + 365L * 24 * 60 * 60 * 1000)
+                val expMillis = item?.expiryDate ?: ExpiryService.yearMonthToStoredExpiryMillis(
+                    ExpiryService.currentYearMonth().plusYears(1)
+                )
                 viewModel.insertOrUpdateInventoryItem(
                     medicineId = target.medicine.id,
                     quantity = newQuantity,
@@ -180,12 +187,16 @@ fun OneTimeMedicationsScreen(
                         Text(
                             text = stringResource(R.string.one_time_meds_title),
                             fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp
+                            fontSize = 18.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = stringResource(R.string.one_time_meds_subtitle),
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -253,7 +264,9 @@ fun OneTimeMedicationsScreen(
             onDismiss = { restockTarget = null },
             onConfirmRefill = { newQuantity ->
                 val item = target.primaryInventoryItem
-                val expMillis = item?.expiryDate ?: (System.currentTimeMillis() + 365L * 24 * 60 * 60 * 1000)
+                val expMillis = item?.expiryDate ?: ExpiryService.yearMonthToStoredExpiryMillis(
+                    ExpiryService.currentYearMonth().plusYears(1)
+                )
                 viewModel.insertOrUpdateInventoryItem(
                     medicineId = target.medicine.id,
                     quantity = newQuantity,
@@ -278,10 +291,11 @@ private fun DepletedMedicineCard(
     val context = LocalContext.current
     val medicine = entry.medicine
     val item = entry.primaryInventoryItem
-    val expIso = item?.expiryDate?.let { ExpiryService.millisToLocalDate(it).toString() } ?: "—"
+    val expDisplay = item?.expiryDate?.let { ExpiryService.formatExpiryMonthYear(it) } ?: "—"
     val rawUnit = item?.unit?.ifBlank { medicine.form } ?: medicine.form
     val unitLabel = getLocalizedUnit(rawUnit, context)
     val formLabel = getLocalizedForm(medicine.form, context)
+    val freqSummary = formatMedicineFrequencySummary(context, medicine)
 
     Card(
         modifier = Modifier
@@ -321,6 +335,7 @@ private fun DepletedMedicineCard(
                         )
                     }
                 }
+                Spacer(modifier = Modifier.width(8.dp))
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = if (isRefillPage) Color(0xFFFEF3C7) else MaterialTheme.colorScheme.secondaryContainer
@@ -330,6 +345,7 @@ private fun DepletedMedicineCard(
                         color = if (isRefillPage) Color(0xFF92400E) else MaterialTheme.colorScheme.onSecondaryContainer,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
+                        maxLines = 1,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
@@ -342,8 +358,9 @@ private fun DepletedMedicineCard(
                 if (!medicine.strength.isNullOrBlank()) add(stringResource(R.string.strength_label_value, medicine.strength))
                 add(stringResource(R.string.remaining_label_value, "0 $unitLabel"))
                 if (!medicine.prescribedDosage.isNullOrBlank()) add(stringResource(R.string.dosage_label_value, medicine.prescribedDosage))
+                if (!freqSummary.isNullOrBlank()) add(freqSummary)
                 if (!medicine.administrationRoute.isNullOrBlank()) add(stringResource(R.string.route_label_value, getLocalizedRoute(medicine.administrationRoute, context)))
-                add(stringResource(R.string.expiry_label_value, expIso))
+                add(stringResource(R.string.expiry_label_value, expDisplay))
             }.joinToString(" • ")
 
             Text(
@@ -360,23 +377,37 @@ private fun DepletedMedicineCard(
             ) {
                 OutlinedButton(
                     onClick = onOpenDetails,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
+                        .heightIn(min = 48.dp)
                         .testTag("open_details_btn_${medicine.id}"),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Text(stringResource(R.string.med_details_btn), fontSize = 12.sp)
+                    Text(
+                        stringResource(R.string.med_details_btn),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 Button(
                     onClick = onQuickRefill,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
+                        .heightIn(min = 48.dp)
                         .testTag("update_inventory_btn_${medicine.id}"),
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Icon(Icons.Default.AddCircleOutline, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (isRefillPage) stringResource(R.string.refill_stock_btn) else stringResource(R.string.update_stock_btn), fontSize = 12.sp)
+                    Text(
+                        if (isRefillPage) stringResource(R.string.refill_stock_btn) else stringResource(R.string.update_stock_btn),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

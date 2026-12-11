@@ -19,6 +19,52 @@ object MedicationScheduleEngine {
      * If [millis] is an exact UTC midnight timestamp (as produced by Material3 DatePicker),
      * it is interpreted in UTC to prevent off-by-one-day shifts in negative timezone offsets.
      */
+    /**
+     * Formats epoch milliseconds as "MM/YYYY" (e.g. "03/2028") for expiry displays.
+     */
+    fun millisToExpiryMonthYear(
+        millis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        val effectiveTz = if (millis > 0L && millis % 86_400_000L == 0L) {
+            TimeZone.getTimeZone("UTC")
+        } else {
+            timeZone
+        }
+        val cal = Calendar.getInstance(effectiveTz, Locale.US).apply {
+            timeInMillis = millis
+        }
+        val y = cal.get(Calendar.YEAR)
+        val m = cal.get(Calendar.MONTH) + 1
+        return String.format(Locale.US, "%02d/%04d", m, y)
+    }
+
+    /**
+     * Generates evenly spaced daily time slots for an EVERY_X_HOURS schedule starting at [firstDoseTimeHm].
+     */
+    fun generateHourlyTimeSlots(
+        firstDoseTimeHm: String,
+        intervalHours: Int,
+        dosage: Double,
+        unit: String
+    ): List<ScheduledTimeSlot> {
+        val stepHours = intervalHours.coerceIn(1, 24)
+        val (startH, startM) = parseTimeHmParts(firstDoseTimeHm) ?: (8 to 0)
+        val startTotalMins = startH * 60 + startM
+        val stepMins = stepHours * 60
+        val count = (24 / stepHours).coerceAtLeast(1)
+        val times = linkedSetOf<String>()
+        for (i in 0 until count) {
+            val totalMins = (startTotalMins + i * stepMins) % (24 * 60)
+            val h = totalMins / 60
+            val m = totalMins % 60
+            times.add(String.format(Locale.US, "%02d:%02d", h, m))
+        }
+        return times.sorted().map { hm ->
+            ScheduledTimeSlot(timeHm = hm, dosage = dosage, unit = unit)
+        }
+    }
+
     fun millisToLocalDateIso(
         millis: Long,
         timeZone: TimeZone = TimeZone.getDefault()
@@ -223,6 +269,7 @@ object MedicationScheduleEngine {
                 medicineName = medicineName,
                 expiryDateMillis = null,
                 expiryDateIso = null,
+                expiryDisplayMonthYear = null,
                 daysRemaining = null,
                 canActivateSchedule = false,
                 requiresExpiringSoonAcknowledgment = false,
@@ -230,20 +277,26 @@ object MedicationScheduleEngine {
             )
         }
 
-        val expiryIso = millisToLocalDateIso(expiryDateMillis, timeZone)
-        val parsedParts = parseIsoDateParts(expiryIso)
+        val rawExpiryIso = millisToLocalDateIso(expiryDateMillis, timeZone)
+        val parsedParts = parseIsoDateParts(rawExpiryIso)
         if (parsedParts == null) {
             return ExpiryEvaluationResult(
                 status = ExpirySafetyStatus.INVALID_EXPIRY,
                 medicineName = medicineName,
                 expiryDateMillis = expiryDateMillis,
-                expiryDateIso = expiryIso,
+                expiryDateIso = rawExpiryIso,
+                expiryDisplayMonthYear = null,
                 daysRemaining = null,
                 canActivateSchedule = false,
                 requiresExpiringSoonAcknowledgment = false,
                 requiresExpiryEntry = true
             )
         }
+
+        // Normalize to the 1st of the expiry month (medicines expire on the 1st of their expiry month)
+        val (expYear, expMonth, _) = parsedParts
+        val expiryMonthStartIso = String.format(Locale.US, "%04d-%02d-01", expYear, expMonth)
+        val expiryDisplay = String.format(Locale.US, "%02d/%04d", expMonth, expYear)
 
         val referenceCal = Calendar.getInstance(timeZone, Locale.US).apply {
             timeInMillis = referenceTimeMillis
@@ -255,15 +308,16 @@ object MedicationScheduleEngine {
             referenceCal.get(Calendar.MONTH) + 1,
             referenceCal.get(Calendar.DAY_OF_MONTH)
         )
-        val daysRem = daysBetween(referenceIso, expiryIso)
+        val daysRem = daysBetween(referenceIso, expiryMonthStartIso)
 
-        // Strict expiry check: if calendar date is today or earlier (daysRem <= 0) OR exact timestamp has passed
-        if (daysRem <= 0 || expiryDateMillis <= referenceTimeMillis) {
+        // Strict expiry check: expired starting on the 1st of the expiry month (daysRem <= 0)
+        if (daysRem <= 0) {
             return ExpiryEvaluationResult(
                 status = ExpirySafetyStatus.EXPIRED,
                 medicineName = medicineName,
                 expiryDateMillis = expiryDateMillis,
-                expiryDateIso = expiryIso,
+                expiryDateIso = expiryMonthStartIso,
+                expiryDisplayMonthYear = expiryDisplay,
                 daysRemaining = daysRem.coerceAtMost(0),
                 canActivateSchedule = false,
                 requiresExpiringSoonAcknowledgment = false,
@@ -277,7 +331,8 @@ object MedicationScheduleEngine {
                 status = ExpirySafetyStatus.EXPIRING_SOON,
                 medicineName = medicineName,
                 expiryDateMillis = expiryDateMillis,
-                expiryDateIso = expiryIso,
+                expiryDateIso = expiryMonthStartIso,
+                expiryDisplayMonthYear = expiryDisplay,
                 daysRemaining = daysRem,
                 canActivateSchedule = true,
                 requiresExpiringSoonAcknowledgment = true,
@@ -289,7 +344,8 @@ object MedicationScheduleEngine {
             status = ExpirySafetyStatus.VALID,
             medicineName = medicineName,
             expiryDateMillis = expiryDateMillis,
-            expiryDateIso = expiryIso,
+            expiryDateIso = expiryMonthStartIso,
+            expiryDisplayMonthYear = expiryDisplay,
             daysRemaining = daysRem,
             canActivateSchedule = true,
             requiresExpiringSoonAcknowledgment = false,
@@ -298,13 +354,16 @@ object MedicationScheduleEngine {
     }
 
     /**
-     * Generates a non-hardcoded expiry warning message from actual stored data.
+     * Generates a non-hardcoded expiry warning message from actual stored data, formatted as MM/YYYY.
      */
     fun buildExpiredWarningMessage(
         medicineName: String,
         expiryDateIso: String
     ): String {
-        return "This medicine has expired and cannot be scheduled. Please select a medicine that has not expired. (Medicine: $medicineName, Expiry: $expiryDateIso)"
+        val displayExpiry = parseIsoDateParts(expiryDateIso)?.let { (y, m, _) ->
+            String.format(Locale.US, "%02d/%04d", m, y)
+        } ?: expiryDateIso
+        return "This medicine has expired and cannot be scheduled. Please select a medicine that has not expired. (Medicine: $medicineName, Expiry: $displayExpiry)"
     }
 
     /**
@@ -342,24 +401,38 @@ object MedicationScheduleEngine {
             }
         }
 
-        if (draft.timeSlots.isEmpty()) {
-            errors.add(ScheduleValidationError.EMPTY_REMINDER_TIMES)
-        } else {
-            for (slot in draft.timeSlots) {
-                if (parseTimeHmParts(slot.timeHm) == null) {
-                    errors.add(ScheduleValidationError.INVALID_REMINDER_TIME_FORMAT)
-                }
-                if (slot.dosage <= 0.0 || slot.dosage.isNaN()) {
-                    errors.add(ScheduleValidationError.INVALID_SLOT_DOSAGE)
+        if (draft.frequency != ScheduleFrequency.AS_NEEDED) {
+            if (draft.timeSlots.isEmpty()) {
+                errors.add(ScheduleValidationError.EMPTY_REMINDER_TIMES)
+            } else {
+                for (slot in draft.timeSlots) {
+                    if (parseTimeHmParts(slot.timeHm) == null) {
+                        errors.add(ScheduleValidationError.INVALID_REMINDER_TIME_FORMAT)
+                    }
+                    if (slot.dosage <= 0.0 || slot.dosage.isNaN()) {
+                        errors.add(ScheduleValidationError.INVALID_SLOT_DOSAGE)
+                    }
                 }
             }
         }
 
         when (draft.frequency) {
-            ScheduleFrequency.DAILY -> Unit
+            ScheduleFrequency.DAILY, ScheduleFrequency.AS_NEEDED -> Unit
+            ScheduleFrequency.EVERY_X_HOURS -> {
+                val hours = draft.intervalHours ?: 0
+                if (hours !in 1..24) {
+                    errors.add(ScheduleValidationError.INVALID_INTERVAL_HOURS)
+                }
+            }
             ScheduleFrequency.SELECTED_DAYS -> {
                 if (draft.selectedDaysOfWeek.isEmpty() || draft.selectedDaysOfWeek.any { it !in 1..7 }) {
                     errors.add(ScheduleValidationError.EMPTY_SELECTED_DAYS)
+                }
+            }
+            ScheduleFrequency.WEEKLY -> {
+                val daysStep = draft.intervalDays ?: 7
+                if (daysStep < 7 || daysStep > 364) {
+                    errors.add(ScheduleValidationError.INVALID_INTERVAL_DAYS)
                 }
             }
             ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> {
@@ -390,8 +463,8 @@ object MedicationScheduleEngine {
             ExpirySafetyStatus.VALID -> Unit
         }
 
-        // Also check if startDateIso is already after the recorded expiry date
-        if (expiryEval.expiryDateIso != null && startParts != null && draft.startDateIso > expiryEval.expiryDateIso) {
+        // Also check if startDateIso is on or after the 1st of the expiry month
+        if (expiryEval.expiryDateIso != null && startParts != null && draft.startDateIso >= expiryEval.expiryDateIso) {
             if (ScheduleValidationError.MEDICINE_EXPIRED !in errors) {
                 errors.add(ScheduleValidationError.SCHEDULE_EXTENDS_PAST_EXPIRY)
             }
@@ -414,7 +487,8 @@ object MedicationScheduleEngine {
         if (!endIso.isNullOrBlank() && dateIso > endIso) return false
 
         return when (ScheduleFrequency.fromKey(schedule.frequencyType)) {
-            ScheduleFrequency.DAILY -> true
+            ScheduleFrequency.DAILY, ScheduleFrequency.EVERY_X_HOURS -> true
+            ScheduleFrequency.AS_NEEDED -> false
             ScheduleFrequency.SELECTED_DAYS -> {
                 val allowedDays = schedule.selectedDaysMask
                     ?.split(",")
@@ -422,6 +496,11 @@ object MedicationScheduleEngine {
                     ?.toSet()
                     .orEmpty()
                 if (allowedDays.isEmpty()) false else getIsoDayOfWeek(dateIso) in allowedDays
+            }
+            ScheduleFrequency.WEEKLY -> {
+                val step = (schedule.intervalDays ?: 7).coerceAtLeast(7)
+                val diff = daysBetween(schedule.startDateIso, dateIso)
+                diff >= 0 && (diff % step == 0)
             }
             ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> {
                 val step = (schedule.intervalDays ?: 1).coerceAtLeast(1)
@@ -604,7 +683,11 @@ object MedicationScheduleEngine {
         existingDoseRecords: List<DoseRecord> = emptyList(),
         timeZone: TimeZone = TimeZone.getDefault()
     ): List<InventorySufficiencyInfo> {
-        val activeSchedules = schedules.filter { it.status == ScheduleStatus.ACTIVE.key && it.medicineId != null }
+        val activeSchedules = schedules.filter {
+            it.status == ScheduleStatus.ACTIVE.key &&
+                it.medicineId != null &&
+                ScheduleFrequency.fromKey(it.frequencyType) != ScheduleFrequency.AS_NEEDED
+        }
         if (activeSchedules.isEmpty()) return emptyList()
 
         val byMedId = activeSchedules.groupBy { it.medicineId!! }
@@ -614,8 +697,11 @@ object MedicationScheduleEngine {
             val firstSched = medSchedules.first()
             val allMedItems = inventoryItems.filter { it.medicineId == medId }
             val nonExpiredItems = allMedItems.filter { item ->
-                val expIso = millisToLocalDateIso(item.expiryDate, timeZone)
-                daysBetween(startDateIso, expIso) > 0
+                val rawExpIso = millisToLocalDateIso(item.expiryDate, timeZone)
+                val expMonthStartIso = parseIsoDateParts(rawExpIso)?.let { (y, m, _) ->
+                    String.format(Locale.US, "%04d-%02d-01", y, m)
+                } ?: rawExpIso
+                daysBetween(startDateIso, expMonthStartIso) > 0
             }
             val effectiveItems = nonExpiredItems.ifEmpty { allMedItems }
             val primaryItem = firstSched.inventoryItemId?.let { id -> effectiveItems.find { it.id == id } }

@@ -1,0 +1,224 @@
+{
+  "entities": {
+    "UserAccountProfile": {
+      "title": "UserAccountProfile",
+      "description": "Authenticated user account profile and preferences for Home Medicine Cabinet.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the account owner." },
+        "displayName": { "type": "string", "description": "User display name." },
+        "email": { "type": "string", "format": "email", "description": "Account email address." },
+        "emailVerified": { "type": "boolean", "description": "Whether email is verified in Firebase Auth." },
+        "photoUrl": { "type": "string", "description": "Optional profile avatar URL." },
+        "preferredLanguage": { "type": "string", "enum": ["ar", "en", "fr", "de"], "description": "Preferred UI language." },
+        "expiryWarningDays": { "type": "integer", "description": "Configured near-expiration warning threshold in days (1..365)." },
+        "role": { "type": "string", "description": "Server-assigned role (USER, SUPER_ADMIN, USER_MANAGER, SUPPORT_MANAGER, BUG_REPORT_MANAGER)." },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "DISABLED"], "description": "Server-controlled account status." },
+        "subscriptionStatus": { "type": "string", "description": "Synced subscription status summary." },
+        "activePlanId": { "type": "string", "description": "Synced active subscription plan ID." },
+        "subscriptionExpiresAtMillis": { "type": "integer", "description": "Subscription expiry timestamp in millis." },
+        "lastLoginAtMillis": { "type": "integer", "description": "Last authenticated login timestamp." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp." }
+      },
+      "required": ["userId", "displayName", "preferredLanguage", "expiryWarningDays", "createdAt", "updatedAt"]
+    },
+    "CloudMedicineRecord": {
+      "title": "CloudMedicineRecord",
+      "description": "Per-user cloud medicine record stored under the authenticated user's cabinet subcollection.",
+      "type": "object",
+      "properties": {
+        "medicineId": { "type": "string" },
+        "userId": { "type": "string" },
+        "tradeName": { "type": "string" },
+        "scientificName": { "type": "string" },
+        "form": { "type": "string" },
+        "strength": { "type": "string" },
+        "manufacturer": { "type": "string" },
+        "expiryDateMillis": { "type": "integer" },
+        "needsRefrigeration": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["medicineId", "userId", "tradeName", "form", "needsRefrigeration", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server-managed administrator role and permissions record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "username": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "role": { "type": "string" },
+        "permissions": { "type": "array", "items": { "type": "string" } },
+        "active": { "type": "boolean" },
+        "permanentEmailBound": { "type": "boolean" },
+        "tempLoginDisabled": { "type": "boolean" },
+        "updatedAtMillis": { "type": "integer" }
+      },
+      "required": ["uid", "role", "active"]
+    },
+    "SubscriptionRecord": {
+      "title": "SubscriptionRecord",
+      "description": "Server-authoritative UID-linked Premium subscription record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "status": { "type": "string", "enum": ["FREE", "TRIAL", "ACTIVE", "CANCELLED", "GRACE_PERIOD", "PAYMENT_FAILED", "EXPIRED", "PENDING"] },
+        "planId": { "type": "string" },
+        "startedAtMillis": { "type": "integer" },
+        "expiresAtMillis": { "type": "integer" },
+        "autoRenewEnabled": { "type": "boolean" },
+        "isRestored": { "type": "boolean" },
+        "provider": { "type": "string" },
+        "source": { "type": "string" },
+        "updatedAtMillis": { "type": "integer" }
+      },
+      "required": ["userId", "status", "autoRenewEnabled"]
+    },
+    "CloudBugReport": {
+      "title": "CloudBugReport",
+      "description": "Technical bug report metadata synced for Admin Dashboard triage alongside Telegram delivery.",
+      "type": "object",
+      "properties": {
+        "reportId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "category": { "type": "string" },
+        "shortDescription": { "type": "string" },
+        "detailedDescription": { "type": "string" },
+        "status": { "type": "string", "enum": ["NEW", "UNDER_REVIEW", "IN_PROGRESS", "RESOLVED", "REJECTED"] },
+        "appVersion": { "type": "string" },
+        "deviceInfo": { "type": "string" },
+        "screenshotCount": { "type": "integer" },
+        "adminNote": { "type": "string" },
+        "assignedAdminUid": { "type": "string" },
+        "duplicateOfId": { "type": "string" },
+        "createdAtMillis": { "type": "integer" },
+        "updatedAtMillis": { "type": "integer" }
+      },
+      "required": ["reportId", "userId", "category", "shortDescription", "status", "createdAtMillis"]
+    },
+    "CloudSupportConversation": {
+      "title": "CloudSupportConversation",
+      "description": "Support conversation synced for Admin Dashboard alongside Telegram live chat.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userReference": { "type": "string" },
+        "status": { "type": "string", "enum": ["OPEN", "WAITING_FOR_SUPPORT", "REPLIED", "CLOSED"] },
+        "lastMessagePreview": { "type": "string" },
+        "internalNote": { "type": "string" },
+        "createdAtMillis": { "type": "integer" },
+        "updatedAtMillis": { "type": "integer" }
+      },
+      "required": ["conversationId", "userId", "status", "createdAtMillis"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Public remote application configuration (maintenance mode, version info, safe feature flags).",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string" },
+        "minimumSupportedVersion": { "type": "string" },
+        "latestVersion": { "type": "string" },
+        "announcementBanner": { "type": "string" },
+        "featureFlags": { "type": "object" },
+        "updatedAtMillis": { "type": "integer" }
+      }
+    },
+    "AdminNotification": {
+      "title": "AdminNotification",
+      "description": "System and operational alert records.",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "category": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAtMillis": { "type": "integer" }
+      },
+      "required": ["notificationId", "title", "message", "category", "read", "createdAtMillis"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable backend-written audit trail for all sensitive account, subscription, and admin actions.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "actionType": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "details": { "type": "object" },
+        "createdAtMillis": { "type": "integer" }
+      },
+      "required": ["actorUid", "actionType", "targetType", "targetId", "createdAtMillis"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccountProfile" },
+      "description": "Private authenticated user account profile document isolated per Firebase UID."
+    },
+    "/users/{userId}/medicines/{medicineId}": {
+      "schema": { "$ref": "#/entities/CloudMedicineRecord" },
+      "description": "User-scoped cloud medicine cabinet subcollection."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Server-managed administrator role and permissions record."
+    },
+    "/adminCredentials/{userId}": {
+      "schema": { "type": "object" },
+      "description": "Strictly backend-only scrypt password hashes and temp admin binding state (zero client access)."
+    },
+    "/subscriptions/{userId}": {
+      "schema": { "$ref": "#/entities/SubscriptionRecord" },
+      "description": "Server-authoritative UID-linked Premium subscription state."
+    },
+    "/subscriptionEvents/{eventId}": {
+      "schema": { "type": "object" },
+      "description": "Backend idempotency ledger and purchase-token ownership lock."
+    },
+    "/entitlementOverrides/{overrideId}": {
+      "schema": { "type": "object" },
+      "description": "Backend audit records for manual admin subscription overrides."
+    },
+    "/bugReports/{reportId}": {
+      "schema": { "$ref": "#/entities/CloudBugReport" },
+      "description": "Bug reports readable/triageable by admins and owners."
+    },
+    "/supportConversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/CloudSupportConversation" },
+      "description": "Customer support conversations isolated by owner and accessible to support admins."
+    },
+    "/supportConversations/{conversationId}/messages/{messageId}": {
+      "schema": { "type": "object" },
+      "description": "Messages belonging to a support conversation."
+    },
+    "/appConfig/{docId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Public safe app configuration and feature flags (never stores secrets)."
+    },
+    "/adminNotifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AdminNotification" },
+      "description": "Operational notifications for administrators and targeted broadcasts."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Append-only immutable backend audit trail."
+    },
+    "/deletedAccountRetentions/{userId}": {
+      "schema": { "type": "object" },
+      "description": "Backend-only anonymized billing/subscription retention record after account deletion."
+    }
+  }
+}

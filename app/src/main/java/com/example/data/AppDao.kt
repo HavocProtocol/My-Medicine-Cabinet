@@ -36,6 +36,9 @@ interface AppDao {
     @Query("SELECT * FROM alerts WHERE inventoryItemId = :itemId AND type = :type")
     suspend fun getAlertByItemAndType(itemId: Int, type: String): Alert?
 
+    @Query("DELETE FROM alerts WHERE inventoryItemId = :itemId AND type IN ('EXPIRED', 'EXPIRING_SOON')")
+    suspend fun deleteExpiryAlertsForItem(itemId: Int)
+
     @Query("SELECT * FROM categories")
     fun getAllCategories(): Flow<List<Category>>
 

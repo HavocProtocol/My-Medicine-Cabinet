@@ -1,0 +1,21 @@
+{
+  "name": "hmc-firebase-backend",
+  "version": "1.0.0",
+  "description": "Firebase Cloud Functions & Admin Control Plane for Home Medicine Cabinet",
+  "main": "lib/index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test test/backend.test.js",
+    "bootstrap-admin": "npm run build && node lib/scripts/bootstrapAdmin.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.2.0",
+    "firebase-functions": "^6.3.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

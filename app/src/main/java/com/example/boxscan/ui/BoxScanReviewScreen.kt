@@ -1,6 +1,6 @@
 package com.example.boxscan.ui
 
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,6 +30,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.example.R
@@ -41,10 +43,15 @@ import com.example.boxscan.models.FieldCandidate
 import com.example.boxscan.models.MedForm
 import com.example.boxscan.models.MedicineDraft
 import com.example.boxscan.models.NormalizedRect
+import com.example.boxscan.ocr.ImagePreprocessor
 import com.example.safety.ExpiryService
 import com.example.safety.ExpiryStatus
 import com.example.safety.SafetyStrings
+import com.example.ui.components.MonthYearPickerDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import java.time.YearMonth
 
 /**
  * Interactive review screen for multi-side medicine box OCR results.
@@ -57,7 +64,7 @@ import java.time.LocalDate
  * - Expired disposal safety banner ([SafetyStrings.EXPIRED_DISPOSAL]) when expiry is in the past
  * - Raw recognized text viewer per side ("عرض النص المستخرج")
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun BoxScanReviewScreen(
     scanResult: BoxScanResult,
@@ -76,7 +83,13 @@ fun BoxScanReviewScreen(
     var manufacturer by remember(scanResult) { mutableStateOf(initialDraft.manufacturer.orEmpty()) }
     var batchNumber by remember(scanResult) { mutableStateOf(initialDraft.batchNumber.orEmpty()) }
     var manufacturingDate by remember(scanResult) { mutableStateOf(initialDraft.manufacturingDate.orEmpty()) }
-    var expiryDate by remember(scanResult) { mutableStateOf(initialDraft.expiryDate.orEmpty()) }
+    var expiryDate by remember(scanResult) {
+        val raw = initialDraft.expiryDate.orEmpty()
+        val normalized = ExpiryService.parseExpiryMonthYear(raw)?.let {
+            ExpiryService.formatExpiryMonthYear(it)
+        } ?: raw
+        mutableStateOf(normalized)
+    }
     var needsRefrigeration by remember(scanResult) { mutableStateOf(initialDraft.needsRefrigeration == true) }
 
     // Explicit human review confirmation flags
@@ -89,15 +102,13 @@ fun BoxScanReviewScreen(
             (scanResult.alternatives[BoxScanField.NEEDS_REFRIGERATION]?.isNotEmpty() == true)
     }
 
-    // Re-evaluate whether the current expiryDate is in the past
-    val parsedExpiryLocalDate = remember(expiryDate) {
-        runCatching {
-            if (expiryDate.isNotBlank()) LocalDate.parse(expiryDate.trim()) else null
-        }.getOrNull()
+    // Re-evaluate whether the current expiryDate (MM/YYYY) is expired (starting on 1st of expiry month)
+    val parsedExpiryYearMonth = remember(expiryDate) {
+        ExpiryService.parseExpiryMonthYear(expiryDate)
     }
-    val isCurrentExpiryPast = remember(parsedExpiryLocalDate) {
-        if (parsedExpiryLocalDate != null) {
-            ExpiryService.classify(LocalDate.now(), parsedExpiryLocalDate) == ExpiryStatus.EXPIRED
+    val isCurrentExpiryPast = remember(parsedExpiryYearMonth) {
+        if (parsedExpiryYearMonth != null) {
+            ExpiryService.classifyYearMonth(LocalDate.now(), parsedExpiryYearMonth) == ExpiryStatus.EXPIRED
         } else {
             scanResult.isExpiryPast
         }
@@ -105,6 +116,7 @@ fun BoxScanReviewScreen(
 
     // Dialog states
     var showRawTextDialog by remember { mutableStateOf(false) }
+    var showExpiryPickerDialog by remember { mutableStateOf(false) }
     var zoomedCandidate by remember { mutableStateOf<Pair<CapturedSide, NormalizedRect?>?>(null) }
 
     val noTextExtracted = remember(scanResult) {
@@ -115,16 +127,20 @@ fun BoxScanReviewScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
                             text = stringResource(R.string.box_scan_review_title),
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = stringResource(R.string.box_scan_review_subtitle),
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -139,15 +155,22 @@ fun BoxScanReviewScreen(
                 actions = {
                     TextButton(
                         onClick = { showRawTextDialog = true },
-                        modifier = Modifier.testTag("show_recognized_text_button")
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("show_recognized_text_button")
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Article,
-                            contentDescription = null,
+                            contentDescription = stringResource(R.string.box_scan_show_raw_text),
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.box_scan_show_raw_text))
+                        Text(
+                            text = stringResource(R.string.box_scan_raw_text_short),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             )
@@ -157,80 +180,114 @@ fun BoxScanReviewScreen(
                 tonalElevation = 4.dp,
                 shadowElevation = 8.dp
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    if (expiryDate.isNotBlank() && !expiryConfirmed) {
-                        Text(
-                            text = stringResource(R.string.box_scan_confirm_expiry_prompt),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 600.dp)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedButton(
-                            onClick = onBackToCapture,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(50.dp)
-                        ) {
-                            Icon(Icons.Default.CameraAlt, contentDescription = null)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.box_scan_add_retake_side))
-                        }
-                        Button(
-                            onClick = {
-                                val finalDraft = MedicineDraft(
-                                    tradeName = tradeName.trim().ifBlank { null },
-                                    scientificName = scientificName.trim().ifBlank { null },
-                                    strength = strength.trim().ifBlank { null },
-                                    form = selectedForm,
-                                    manufacturer = manufacturer.trim().ifBlank { null },
-                                    batchNumber = batchNumber.trim().ifBlank { null },
-                                    expiryDate = expiryDate.trim().ifBlank { null },
-                                    manufacturingDate = manufacturingDate.trim().ifBlank { null },
-                                    packQuantity = packQuantity.trim().ifBlank { null },
-                                    needsRefrigeration = if (needsRefrigeration) true else null,
-                                    expiryExplicitlyConfirmed = expiryConfirmed,
-                                    refrigerationExplicitlyConfirmed = refrigerationConfirmed,
-                                    barcode = null,
-                                    indications = null,
-                                    warnings = null,
-                                    usageMode = null
-                                )
-                                onConfirmDraft(finalDraft)
-                            },
-                            enabled = expiryDate.isBlank() || expiryConfirmed,
-                            modifier = Modifier
-                                .weight(1.4f)
-                                .height(50.dp)
-                                .testTag("box_scan_continue_to_form_button"),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(Icons.Default.Check, contentDescription = null)
-                            Spacer(modifier = Modifier.width(6.dp))
+                        if (expiryDate.isNotBlank() && !expiryConfirmed) {
                             Text(
-                                text = stringResource(R.string.box_scan_continue_to_add),
-                                fontWeight = FontWeight.Bold
+                                text = stringResource(R.string.box_scan_confirm_expiry_prompt),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
                             )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = onBackToCapture,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 50.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.CameraAlt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.box_scan_add_retake_side),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    val normalizedExpiry = ExpiryService.parseExpiryMonthYear(expiryDate)?.let {
+                                        ExpiryService.formatExpiryMonthYear(it)
+                                    } ?: expiryDate.trim().ifBlank { null }
+                                    val finalDraft = MedicineDraft(
+                                        tradeName = tradeName.trim().ifBlank { null },
+                                        scientificName = scientificName.trim().ifBlank { null },
+                                        strength = strength.trim().ifBlank { null },
+                                        form = selectedForm,
+                                        manufacturer = manufacturer.trim().ifBlank { null },
+                                        batchNumber = batchNumber.trim().ifBlank { null },
+                                        expiryDate = normalizedExpiry,
+                                        manufacturingDate = manufacturingDate.trim().ifBlank { null },
+                                        packQuantity = packQuantity.trim().ifBlank { null },
+                                        needsRefrigeration = if (needsRefrigeration) true else null,
+                                        expiryExplicitlyConfirmed = expiryConfirmed,
+                                        refrigerationExplicitlyConfirmed = refrigerationConfirmed,
+                                        barcode = null,
+                                        indications = null,
+                                        warnings = null,
+                                        usageMode = null
+                                    )
+                                    onConfirmDraft(finalDraft)
+                                },
+                                enabled = expiryDate.isBlank() || expiryConfirmed,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(1.35f)
+                                    .heightIn(min = 50.dp)
+                                    .testTag("box_scan_continue_to_form_button"),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.box_scan_continue_to_add),
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .imePadding()
+                .imePadding(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 600.dp)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -293,6 +350,37 @@ fun BoxScanReviewScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF92400E),
                             fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            // 2b. Extraction Service Error Banner (e.g. network / App Check / decode error)
+            val errDetail = scanResult.extractionError
+            if (!errDetail.isNullOrBlank()) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("box_scan_extraction_error_card")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = stringResource(R.string.box_scan_extraction_error, errDetail),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
                         )
                     }
                 }
@@ -371,18 +459,22 @@ fun BoxScanReviewScreen(
                 onZoomSide = { side, rect -> zoomedCandidate = side to rect }
             )
 
-            // 4f. Expiry Date (With Mandatory Explicit Confirmation)
+            // 4f. Expiry Date (MM/YYYY With Mandatory Explicit Confirmation)
             ReviewExpiryFieldCard(
                 expiryDate = expiryDate,
                 onExpiryDateChange = {
                     expiryDate = it
                     expiryConfirmed = true
                 },
+                onOpenMonthYearPicker = { showExpiryPickerDialog = true },
                 expiryConfirmed = expiryConfirmed,
                 onToggleConfirmed = { expiryConfirmed = it },
                 scanResult = scanResult,
-                onSelectCandidate = {
-                    expiryDate = it.normalizedValue
+                onSelectCandidate = { cand ->
+                    val formatted = ExpiryService.parseExpiryMonthYear(cand.normalizedValue)?.let {
+                        ExpiryService.formatExpiryMonthYear(it)
+                    } ?: cand.normalizedValue
+                    expiryDate = formatted
                     expiryConfirmed = true
                 },
                 onZoomSide = { side, rect -> zoomedCandidate = side to rect }
@@ -434,16 +526,19 @@ fun BoxScanReviewScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.AcUnit,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = stringResource(BoxScanField.NEEDS_REFRIGERATION.labelRes),
                                     style = MaterialTheme.typography.titleSmall,
@@ -483,13 +578,28 @@ fun BoxScanReviewScreen(
                             )
                             Text(
                                 text = stringResource(R.string.box_scan_confirm_refrigeration_checkbox),
-                                style = MaterialTheme.typography.bodySmall
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
                 }
             }
         }
+        }
+    }
+
+    if (showExpiryPickerDialog) {
+        MonthYearPickerDialog(
+            initialYearMonth = parsedExpiryYearMonth ?: YearMonth.now().plusYears(1),
+            minAllowedYearMonth = null,
+            onDismiss = { showExpiryPickerDialog = false },
+            onConfirm = { pickedYm ->
+                expiryDate = ExpiryService.formatExpiryMonthYear(pickedYm)
+                expiryConfirmed = true
+                showExpiryPickerDialog = false
+            }
+        )
     }
 
     // Raw Recognized Text Dialog ("عرض النص المستخرج")
@@ -557,32 +667,44 @@ fun BoxScanReviewScreen(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = stringResource(R.string.box_scan_source_prefix, stringResource(side.sideType.labelRes)),
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                         IconButton(onClick = { zoomedCandidate = null }) {
                             Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel))
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    val bmp = remember(side.imagePath) {
-                        BitmapFactory.decodeFile(side.imagePath)
+                    val bmp by produceState<Bitmap?>(
+                        initialValue = null,
+                        key1 = side.imagePath
+                    ) {
+                        value = withContext(Dispatchers.IO) {
+                            ImagePreprocessor.decodeUprightBitmap(side.imagePath, maxEdge = 1200)
+                        }
                     }
-                    if (bmp != null) {
+                    val loadedBitmap = bmp
+                    if (loadedBitmap != null) {
+                        val aspect = (loadedBitmap.width.toFloat() / loadedBitmap.height.coerceAtLeast(1).toFloat())
+                            .coerceIn(0.6f, 2.2f)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(260.dp)
+                                .heightIn(max = 340.dp)
+                                .aspectRatio(aspect)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color.Black)
                         ) {
                             Image(
-                                bitmap = bmp.asImageBitmap(),
+                                bitmap = loadedBitmap.asImageBitmap(),
                                 contentDescription = stringResource(side.sideType.labelRes),
                                 contentScale = ContentScale.FillBounds,
                                 modifier = Modifier.fillMaxSize()
@@ -614,6 +736,7 @@ fun BoxScanReviewScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReviewFieldCard(
     field: BoxScanField,
@@ -640,11 +763,11 @@ private fun ReviewFieldCard(
             .testTag("review_field_card_${field.name}")
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            // Header row: Field label + Confidence badge + Source side chip
-            Row(
+            // Responsive header: wraps badge onto a new line when width is tight
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = stringResource(field.labelRes),
@@ -732,11 +855,16 @@ private fun ReviewFieldCard(
                         items(alternatives.size) { idx ->
                             val cand = alternatives[idx]
                             val sideLabel = stringResource(cand.sideType.labelRes)
+                            val candidateDisplay = if (cand.medForm != null) {
+                                stringResource(cand.medForm.labelRes)
+                            } else {
+                                cand.value
+                            }
                             FilterChip(
                                 selected = value == cand.value || value == cand.normalizedValue,
                                 onClick = { onSelectCandidate(cand) },
                                 label = {
-                                    Text("${cand.value} ($sideLabel)")
+                                    Text("$candidateDisplay ($sideLabel)")
                                 }
                             )
                         }
@@ -747,6 +875,7 @@ private fun ReviewFieldCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReviewFormFieldCard(
     selectedForm: MedForm?,
@@ -767,10 +896,10 @@ private fun ReviewFormFieldCard(
             .testTag("review_field_card_FORM")
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = stringResource(BoxScanField.FORM.labelRes),
@@ -832,10 +961,12 @@ private fun ReviewFormFieldCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReviewExpiryFieldCard(
     expiryDate: String,
     onExpiryDateChange: (String) -> Unit,
+    onOpenMonthYearPicker: () -> Unit,
     expiryConfirmed: Boolean,
     onToggleConfirmed: (Boolean) -> Unit,
     scanResult: BoxScanResult,
@@ -859,10 +990,10 @@ private fun ReviewExpiryFieldCard(
             .testTag("review_field_card_EXPIRY_DATE")
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = stringResource(
@@ -884,11 +1015,25 @@ private fun ReviewExpiryFieldCard(
                 value = expiryDate,
                 onValueChange = onExpiryDateChange,
                 placeholder = { Text(stringResource(R.string.box_scan_expiry_placeholder)) },
+                supportingText = {
+                    Text(stringResource(R.string.expiry_rule_first_of_month_hint))
+                },
                 singleLine = true,
                 trailingIcon = {
-                    if (expiryDate.isNotEmpty()) {
-                        IconButton(onClick = { onExpiryDateChange("") }) {
-                            Icon(Icons.Default.Clear, contentDescription = stringResource(R.string.box_scan_clear))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (expiryDate.isNotEmpty()) {
+                            IconButton(onClick = { onExpiryDateChange("") }) {
+                                Icon(Icons.Default.Clear, contentDescription = stringResource(R.string.box_scan_clear))
+                            }
+                        }
+                        IconButton(
+                            onClick = onOpenMonthYearPicker,
+                            modifier = Modifier.testTag("review_expiry_picker_button")
+                        ) {
+                            Icon(
+                                Icons.Default.DateRange,
+                                contentDescription = stringResource(R.string.pick_expiry_month_year_cd)
+                            )
                         }
                     }
                 },
@@ -903,11 +1048,14 @@ private fun ReviewExpiryFieldCard(
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(alternatives.size) { idx ->
                         val cand = alternatives[idx]
+                        val displayVal = ExpiryService.parseExpiryMonthYear(cand.normalizedValue)?.let {
+                            ExpiryService.formatExpiryMonthYear(it)
+                        } ?: cand.normalizedValue
                         FilterChip(
-                            selected = expiryDate == cand.normalizedValue,
+                            selected = expiryDate == displayVal || expiryDate == cand.normalizedValue,
                             onClick = { onSelectCandidate(cand) },
                             label = {
-                                Text("${cand.normalizedValue} (${cand.rawText})")
+                                Text("$displayVal (${cand.rawText})")
                             }
                         )
                     }
@@ -939,7 +1087,8 @@ private fun ReviewExpiryFieldCard(
                     text = stringResource(R.string.box_scan_confirm_expiry_checkbox),
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (expiryConfirmed) Color(0xFF166534) else Color(0xFF92400E)
+                    color = if (expiryConfirmed) Color(0xFF166534) else Color(0xFF92400E),
+                    modifier = Modifier.weight(1f)
                 )
             }
 
@@ -951,7 +1100,9 @@ private fun ReviewExpiryFieldCard(
                         Text(
                             text = stringResource(R.string.box_scan_source_prefix, stringResource(primaryCandidate.sideType.labelRes)) +
                                 " (${primaryCandidate.rawText})",
-                            style = MaterialTheme.typography.labelSmall
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     leadingIcon = {
@@ -977,55 +1128,77 @@ private fun ConfidenceIndicatorBadge(
 
     when {
         !hasValue || candidate == null || conf < MultiSideMerger.DRAFT_THRESHOLD -> {
-            // < 0.60: No dot, "لم يتم التأكد — أدخل يدوياً"
-            Text(
-                text = stringResource(R.string.box_scan_conf_unconfirmed),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        conf >= MultiSideMerger.HIGH_CONFIDENCE_THRESHOLD -> {
-            // >= 0.85: Green dot
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF16A34A))
-                )
-                Spacer(modifier = Modifier.width(5.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
+            ) {
                 Text(
-                    text = if (isEstimated) {
-                        stringResource(R.string.box_scan_conf_high_estimated)
-                    } else {
-                        stringResource(R.string.box_scan_conf_high)
-                    },
+                    text = stringResource(R.string.box_scan_conf_unconfirmed),
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFF16A34A),
-                    fontWeight = FontWeight.SemiBold
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    softWrap = true,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
         }
+        conf >= MultiSideMerger.HIGH_CONFIDENCE_THRESHOLD -> {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFFDCFCE7)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF16A34A))
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (isEstimated) {
+                            stringResource(R.string.box_scan_conf_high_estimated)
+                        } else {
+                            stringResource(R.string.box_scan_conf_high)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF15803D),
+                        fontWeight = FontWeight.SemiBold,
+                        softWrap = true
+                    )
+                }
+            }
+        }
         else -> {
-            // 0.60 - 0.849: Amber dot
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFD97706))
-                )
-                Spacer(modifier = Modifier.width(5.dp))
-                Text(
-                    text = if (isEstimated) {
-                        stringResource(R.string.box_scan_conf_review_estimated)
-                    } else {
-                        stringResource(R.string.box_scan_conf_review)
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFD97706),
-                    fontWeight = FontWeight.SemiBold
-                )
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFFFEF3C7)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFD97706))
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (isEstimated) {
+                            stringResource(R.string.box_scan_conf_review_estimated)
+                        } else {
+                            stringResource(R.string.box_scan_conf_review)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFB45309),
+                        fontWeight = FontWeight.SemiBold,
+                        softWrap = true
+                    )
+                }
             }
         }
     }

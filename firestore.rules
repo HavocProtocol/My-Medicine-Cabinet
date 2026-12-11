@@ -1,0 +1,253 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny everything unless explicitly allowed below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED PRIMITIVES ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true)
+      );
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+    function isValidUserAccountProfile(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             data.preferredLanguage is string && data.preferredLanguage in ['ar', 'en', 'fr', 'de'] &&
+             data.expiryWarningDays is int && data.expiryWarningDays >= 1 && data.expiryWarningDays <= 365 &&
+             (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 254)) &&
+             (!('emailVerified' in data) || data.emailVerified is bool) &&
+             (!('photoUrl' in data) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 500));
+    }
+
+    function isValidCloudMedicineRecord(data) {
+      return data.medicineId is string && isValidId(data.medicineId) &&
+             data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.tradeName is string && data.tradeName.size() >= 1 && data.tradeName.size() <= 150 &&
+             data.form is string && data.form.size() >= 1 && data.form.size() <= 40 &&
+             data.needsRefrigeration is bool &&
+             (!('scientificName' in data) || data.scientificName == null || (data.scientificName is string && data.scientificName.size() <= 150)) &&
+             (!('strength' in data) || data.strength == null || (data.strength is string && data.strength.size() <= 60)) &&
+             (!('manufacturer' in data) || data.manufacturer == null || (data.manufacturer is string && data.manufacturer.size() <= 120)) &&
+             (!('expiryDateMillis' in data) || data.expiryDateMillis == null || (data.expiryDateMillis is int && data.expiryDateMillis > 0));
+    }
+
+    // --- /users/{userId} : Owner-isolated user account profile + verified admin directory read ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      // Client profile creation may ONLY write safe profile fields (never role, accountStatus, subscriptionStatus, or isAdmin)
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isOwner(userId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'preferredLanguage', 'expiryWarningDays', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'emailVerified', 'photoUrl', 'preferredLanguage', 'expiryWarningDays', 'createdAt', 'updatedAt']) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidUserAccountProfile(incoming());
+
+      // Client profile updates may ONLY modify safe profile fields; server-controlled role/subscription fields stay immutable
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isOwner(userId) &&
+                       isValidUserAccountProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'emailVerified', 'photoUrl', 'preferredLanguage', 'expiryWarningDays', 'updatedAt']);
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      // --- /users/{userId}/medicines/{medicineId} : User-scoped cloud medicine cabinet ---
+      match /medicines/{medicineId} {
+        allow get: if isValidId(userId) && isValidId(medicineId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(medicineId) &&
+                         isOwner(userId) &&
+                         incoming().medicineId == medicineId &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['medicineId', 'userId', 'tradeName', 'form', 'needsRefrigeration', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['medicineId', 'userId', 'tradeName', 'scientificName', 'form', 'strength', 'manufacturer', 'expiryDateMillis', 'needsRefrigeration', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidCloudMedicineRecord(incoming());
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(medicineId) &&
+                         isOwner(userId) &&
+                         isValidCloudMedicineRecord(incoming()) &&
+                         incoming().medicineId == existing().medicineId &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['tradeName', 'scientificName', 'form', 'strength', 'manufacturer', 'expiryDateMillis', 'needsRefrigeration', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(medicineId) && isOwner(userId);
+      }
+    }
+
+    // --- /admins/{userId} : Server-managed administrator roles (Zero client writes) ---
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // --- /adminCredentials/{userId} : Backend-only scrypt password hashes (Zero client access) ---
+    match /adminCredentials/{userId} {
+      allow read, write: if false;
+    }
+
+    // --- /subscriptions/{userId} : Server-authoritative UID-linked subscriptions (Zero client writes) ---
+    match /subscriptions/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // --- /subscriptionEvents, /entitlementOverrides, /deletedAccountRetentions : Backend-only ---
+    match /subscriptionEvents/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /entitlementOverrides/{overrideId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /deletedAccountRetentions/{userId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // --- /bugReports/{reportId} : Owner creates NEW reports; Admin reviews/updates status & notes ---
+    match /bugReports/{reportId} {
+      allow get: if isValidId(reportId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(reportId) &&
+                       incoming().reportId == reportId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'NEW' &&
+                       incoming().category is string && incoming().category.size() >= 1 && incoming().category.size() <= 64 &&
+                       incoming().shortDescription is string && incoming().shortDescription.size() >= 1 && incoming().shortDescription.size() <= 500 &&
+                       incoming().createdAtMillis is int &&
+                       incoming().keys().hasAll(['reportId', 'userId', 'category', 'shortDescription', 'status', 'createdAtMillis']) &&
+                       incoming().keys().hasOnly(['reportId', 'userId', 'userEmail', 'category', 'shortDescription', 'detailedDescription', 'status', 'appVersion', 'deviceInfo', 'screenshotCount', 'createdAtMillis', 'updatedAtMillis']);
+
+      allow update: if isValidId(reportId) &&
+                       isAdmin() &&
+                       incoming().reportId == existing().reportId &&
+                       incoming().userId == existing().userId &&
+                       incoming().status in ['NEW', 'UNDER_REVIEW', 'IN_PROGRESS', 'RESOLVED', 'REJECTED'] &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'assignedAdminUid', 'duplicateOfId', 'updatedAtMillis']);
+
+      allow delete: if false;
+    }
+
+    // --- /supportConversations/{conversationId} : Isolated support conversations ---
+    match /supportConversations/{conversationId} {
+      allow get: if isValidId(conversationId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(conversationId) &&
+                       incoming().conversationId == conversationId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status in ['OPEN', 'WAITING_FOR_SUPPORT'] &&
+                       incoming().createdAtMillis is int &&
+                       incoming().keys().hasAll(['conversationId', 'userId', 'status', 'createdAtMillis']) &&
+                       incoming().keys().hasOnly(['conversationId', 'userId', 'userReference', 'status', 'lastMessagePreview', 'createdAtMillis', 'updatedAtMillis']);
+
+      allow update: if isValidId(conversationId) && (
+        (isAdmin() &&
+         incoming().conversationId == existing().conversationId &&
+         incoming().userId == existing().userId &&
+         incoming().status in ['OPEN', 'WAITING_FOR_SUPPORT', 'REPLIED', 'CLOSED'] &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'internalNote', 'lastMessagePreview', 'updatedAtMillis'])) ||
+        (isSignedIn() &&
+         existing().userId == request.auth.uid &&
+         incoming().conversationId == existing().conversationId &&
+         incoming().userId == existing().userId &&
+         incoming().status in ['OPEN', 'WAITING_FOR_SUPPORT', 'CLOSED'] &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'lastMessagePreview', 'updatedAtMillis']))
+      );
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get, list: if isValidId(conversationId) && (
+          isAdmin() ||
+          (isSignedIn() && get(/databases/$(database)/documents/supportConversations/$(conversationId)).data.userId == request.auth.uid)
+        );
+        allow create: if isValidId(conversationId) && isValidId(messageId) && (
+          (isAdmin() && incoming().senderType in ['SUPPORT_AGENT', 'SYSTEM']) ||
+          (isSignedIn() &&
+           get(/databases/$(database)/documents/supportConversations/$(conversationId)).data.userId == request.auth.uid &&
+           incoming().senderType == 'USER')
+        ) &&
+        incoming().messageText is string &&
+        incoming().messageText.size() >= 1 &&
+        incoming().messageText.size() <= 2000;
+        allow update, delete: if false;
+      }
+    }
+
+    // --- /appConfig/{docId} : Safe public config & banners (Zero secrets allowed) ---
+    match /appConfig/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if isAdmin();
+      allow write: if isValidId(docId) &&
+                      isAdmin() &&
+                      incoming().keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'minimumSupportedVersion', 'latestVersion', 'announcementBanner', 'featureFlags', 'updatedAtMillis', 'updatedByUid']);
+    }
+
+    // --- /adminNotifications/{notificationId} : Admin alerts & broadcasts ---
+    match /adminNotifications/{notificationId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.targetUid == request.auth.uid);
+      allow create, update: if isValidId(notificationId) && isAdmin();
+      allow delete: if false;
+    }
+
+    // --- /adminAuditLogs/{logId} : Append-only immutable backend audit trail ---
+    match /adminAuditLogs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+  }
+}

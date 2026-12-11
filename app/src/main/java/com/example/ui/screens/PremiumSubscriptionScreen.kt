@@ -46,10 +46,17 @@ fun PremiumSubscriptionScreen(
     onNavigateToVoiceSearch: () -> Unit = {},
     onNavigateToAISearch: () -> Unit = {},
     onNavigateToHelpCenter: () -> Unit = {},
-    onNavigateToSettings: () -> Unit = {}
+    onNavigateToSettings: () -> Unit = {},
+    authSession: com.example.firebase.FirebaseAccountSessionState? = null,
+    onNavigateToAuth: (() -> Unit)? = null,
+    onSubscribeVerified: (suspend (String) -> Result<Unit>)? = null,
+    onRestoreVerified: (suspend () -> Result<Unit>)? = null,
+    onCancelVerified: (suspend () -> Result<Unit>)? = null
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    val authenticatedUser = authSession as? com.example.firebase.FirebaseAccountSessionState.Authenticated
+    val requiresSignInBeforePurchase = onNavigateToAuth != null && authenticatedUser == null
 
     LaunchedEffect(Unit) {
         PremiumEntitlementManager.refreshSubscriptionState(context)
@@ -69,7 +76,10 @@ fun PremiumSubscriptionScreen(
     var isFeedbackError by remember { mutableStateOf(false) }
     var showCancelConfirmDialog by remember { mutableStateOf(false) }
 
-    val dateFormatter = remember { SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()) }
+    val activeLangCode = getActiveAppLanguageCode(context)
+    val dateFormatter = remember(activeLangCode) {
+        SimpleDateFormat("MMM dd, yyyy", Locale.forLanguageTag(activeLangCode))
+    }
 
     val selectedPlan: SubscriptionPlanOption? = remember(selectedPlanId, availablePlans) {
         availablePlans.find { it.planId == selectedPlanId } ?: availablePlans.firstOrNull()
@@ -112,11 +122,24 @@ fun PremiumSubscriptionScreen(
                 Button(
                     onClick = {
                         showCancelConfirmDialog = false
-                        PremiumEntitlementManager.cancelSubscription(
-                            context = context
-                        )
-                        isFeedbackError = false
-                        feedbackBannerMessage = null
+                        if (onCancelVerified != null && authenticatedUser != null) {
+                            isProcessingAction = true
+                            coroutineScope.launch {
+                                val res = onCancelVerified()
+                                isProcessingAction = false
+                                res.onSuccess {
+                                    isFeedbackError = false
+                                    feedbackBannerMessage = null
+                                }.onFailure { err ->
+                                    isFeedbackError = true
+                                    feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                }
+                            }
+                        } else {
+                            PremiumEntitlementManager.cancelSubscription(context = context)
+                            isFeedbackError = false
+                            feedbackBannerMessage = null
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -284,6 +307,45 @@ fun PremiumSubscriptionScreen(
                 dateFormatter = dateFormatter
             )
 
+            authenticatedUser?.let { linkedUser ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth().testTag("premium_linked_account_chip")
+                ) {
+                    Text(
+                        text = "${stringResource(R.string.premium_linked_account_label)}: ${linkedUser.email ?: linkedUser.displayName ?: linkedUser.uid}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            if (requiresSignInBeforePurchase && !isEntitled) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().testTag("premium_auth_gate_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(stringResource(R.string.premium_sign_in_required_title), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text(stringResource(R.string.premium_sign_in_required_desc), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Button(
+                            onClick = { onNavigateToAuth?.invoke() },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("premium_auth_gate_button")
+                        ) {
+                            Text(stringResource(R.string.premium_sign_in_to_subscribe_btn), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
             // Feedback / Error / Cancellation Confirmation Banner (rendered once)
             val cancellationConfirmationMessage = if (subscriptionState.status == SubscriptionStatus.CANCELLED) {
                 val formattedExp = subscriptionState.renewsOrExpiresAtMillis?.let {
@@ -334,7 +396,7 @@ fun PremiumSubscriptionScreen(
                 }
             }
 
-            // B. Premium Benefits Section (All 4 Unified Capabilities)
+            // B. Premium Benefits Section (All Unified Capabilities)
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
                     text = stringResource(R.string.premium_included_section_title),
@@ -351,16 +413,6 @@ fun PremiumSubscriptionScreen(
                     tag = "benefit_card_voice_search",
                     actionLabel = if (isEntitled) stringResource(R.string.premium_feat_voice_cta) else null,
                     onActionClick = onNavigateToVoiceSearch
-                )
-
-                PremiumBenefitCard(
-                    icon = Icons.Outlined.Dns,
-                    title = stringResource(R.string.premium_feat_llm_title),
-                    description = stringResource(R.string.premium_feat_llm_desc),
-                    isUnlocked = isEntitled,
-                    tag = "benefit_card_local_llm",
-                    actionLabel = if (isEntitled) stringResource(R.string.premium_feat_llm_cta) else null,
-                    onActionClick = onNavigateToSettings
                 )
 
                 PremiumBenefitCard(
@@ -509,6 +561,10 @@ fun PremiumSubscriptionScreen(
                     val localizedSelectedTitle = selectedPlan?.let { getLocalizedPlanTitle(it) } ?: stringResource(R.string.badge_premium)
                     Button(
                         onClick = {
+                            if (requiresSignInBeforePurchase) {
+                                onNavigateToAuth?.invoke()
+                                return@Button
+                            }
                             val targetPlan = selectedPlan ?: return@Button
                             val targetPlanTitle = if (targetPlan.planId == PremiumEntitlementManager.PLAN_ANNUAL_ID) {
                                 context.getString(R.string.premium_plan_annual_title)
@@ -517,14 +573,28 @@ fun PremiumSubscriptionScreen(
                             }
                             isProcessingAction = true
                             feedbackBannerMessage = null
-                            val result = PremiumEntitlementManager.subscribeToPlan(context, targetPlan.planId)
-                            isProcessingAction = false
-                            result.onSuccess {
-                                isFeedbackError = false
-                                feedbackBannerMessage = context.getString(R.string.premium_status_activated_msg, targetPlanTitle)
-                            }.onFailure { err ->
-                                isFeedbackError = true
-                                feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                            if (onSubscribeVerified != null) {
+                                coroutineScope.launch {
+                                    val result = onSubscribeVerified(targetPlan.planId)
+                                    isProcessingAction = false
+                                    result.onSuccess {
+                                        isFeedbackError = false
+                                        feedbackBannerMessage = context.getString(R.string.premium_status_activated_msg, targetPlanTitle)
+                                    }.onFailure { err ->
+                                        isFeedbackError = true
+                                        feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                    }
+                                }
+                            } else {
+                                val result = PremiumEntitlementManager.subscribeToPlan(context, targetPlan.planId)
+                                isProcessingAction = false
+                                result.onSuccess {
+                                    isFeedbackError = false
+                                    feedbackBannerMessage = context.getString(R.string.premium_status_activated_msg, targetPlanTitle)
+                                }.onFailure { err ->
+                                    isFeedbackError = true
+                                    feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                }
                             }
                         },
                         enabled = !isProcessingAction && selectedPlan != null,
@@ -594,21 +664,45 @@ fun PremiumSubscriptionScreen(
 
                         OutlinedButton(
                             onClick = {
+                                if (requiresSignInBeforePurchase) {
+                                    onNavigateToAuth?.invoke()
+                                    return@OutlinedButton
+                                }
                                 isProcessingAction = true
                                 feedbackBannerMessage = null
-                                val res = PremiumEntitlementManager.restorePurchases(context)
-                                isProcessingAction = false
-                                res.onSuccess { restoredState ->
-                                    isFeedbackError = false
-                                    val restoredPlanName = if (restoredState.activePlanId == PremiumEntitlementManager.PLAN_MONTHLY_ID) {
-                                        context.getString(R.string.premium_plan_monthly_title)
-                                    } else {
-                                        context.getString(R.string.premium_plan_annual_title)
+                                if (onRestoreVerified != null) {
+                                    coroutineScope.launch {
+                                        val res = onRestoreVerified()
+                                        isProcessingAction = false
+                                        res.onSuccess {
+                                            isFeedbackError = false
+                                            val activeId = PremiumEntitlementManager.subscriptionStateFlow.value.activePlanId
+                                            val restoredPlanName = if (activeId == PremiumEntitlementManager.PLAN_MONTHLY_ID) {
+                                                context.getString(R.string.premium_plan_monthly_title)
+                                            } else {
+                                                context.getString(R.string.premium_plan_annual_title)
+                                            }
+                                            feedbackBannerMessage = context.getString(R.string.premium_status_restored_msg, restoredPlanName)
+                                        }.onFailure { err ->
+                                            isFeedbackError = true
+                                            feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                        }
                                     }
-                                    feedbackBannerMessage = context.getString(R.string.premium_status_restored_msg, restoredPlanName)
-                                }.onFailure { err ->
-                                    isFeedbackError = true
-                                    feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                } else {
+                                    val res = PremiumEntitlementManager.restorePurchases(context)
+                                    isProcessingAction = false
+                                    res.onSuccess { restoredState ->
+                                        isFeedbackError = false
+                                        val restoredPlanName = if (restoredState.activePlanId == PremiumEntitlementManager.PLAN_MONTHLY_ID) {
+                                            context.getString(R.string.premium_plan_monthly_title)
+                                        } else {
+                                            context.getString(R.string.premium_plan_annual_title)
+                                        }
+                                        feedbackBannerMessage = context.getString(R.string.premium_status_restored_msg, restoredPlanName)
+                                    }.onFailure { err ->
+                                        isFeedbackError = true
+                                        feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                    }
                                 }
                             },
                             enabled = !isProcessingAction,
@@ -794,19 +888,39 @@ fun PremiumSubscriptionScreen(
                                 onClick = {
                                     isProcessingAction = true
                                     feedbackBannerMessage = null
-                                    val res = PremiumEntitlementManager.restorePurchases(context)
-                                    isProcessingAction = false
-                                    res.onSuccess { restoredState ->
-                                        isFeedbackError = false
-                                        val restoredPlanName = if (restoredState.activePlanId == PremiumEntitlementManager.PLAN_MONTHLY_ID) {
-                                            context.getString(R.string.premium_plan_monthly_title)
-                                        } else {
-                                            context.getString(R.string.premium_plan_annual_title)
+                                    if (onRestoreVerified != null && authenticatedUser != null) {
+                                        coroutineScope.launch {
+                                            val res = onRestoreVerified()
+                                            isProcessingAction = false
+                                            res.onSuccess {
+                                                isFeedbackError = false
+                                                val activeId = PremiumEntitlementManager.subscriptionStateFlow.value.activePlanId
+                                                val restoredPlanName = if (activeId == PremiumEntitlementManager.PLAN_MONTHLY_ID) {
+                                                    context.getString(R.string.premium_plan_monthly_title)
+                                                } else {
+                                                    context.getString(R.string.premium_plan_annual_title)
+                                                }
+                                                feedbackBannerMessage = context.getString(R.string.premium_status_restored_msg, restoredPlanName)
+                                            }.onFailure { err ->
+                                                isFeedbackError = true
+                                                feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                            }
                                         }
-                                        feedbackBannerMessage = context.getString(R.string.premium_status_restored_msg, restoredPlanName)
-                                    }.onFailure { err ->
-                                        isFeedbackError = true
-                                        feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                    } else {
+                                        val res = PremiumEntitlementManager.restorePurchases(context)
+                                        isProcessingAction = false
+                                        res.onSuccess { restoredState ->
+                                            isFeedbackError = false
+                                            val restoredPlanName = if (restoredState.activePlanId == PremiumEntitlementManager.PLAN_MONTHLY_ID) {
+                                                context.getString(R.string.premium_plan_monthly_title)
+                                            } else {
+                                                context.getString(R.string.premium_plan_annual_title)
+                                            }
+                                            feedbackBannerMessage = context.getString(R.string.premium_status_restored_msg, restoredPlanName)
+                                        }.onFailure { err ->
+                                            isFeedbackError = true
+                                            feedbackBannerMessage = err.message ?: context.getString(R.string.connection_failed)
+                                        }
                                     }
                                 },
                                 enabled = !isProcessingAction,
@@ -906,7 +1020,7 @@ private fun SubscriptionStatusBannerCard(
     dateFormatter: SimpleDateFormat
 ) {
     val (bgColor, borderColor, titleColor, icon) = when {
-        status == SubscriptionStatus.VERIFICATION_FAILED || verificationError != null ->
+        status == SubscriptionStatus.VERIFICATION_FAILED || status == SubscriptionStatus.PAYMENT_FAILED || verificationError != null ->
             Quad(Color(0xFFFEE2E2), Color(0xFFEF4444), Color(0xFF991B1B), Icons.Default.ErrorOutline)
         isEntitled ->
             Quad(Color(0xFFECFDF5), Color(0xFF10B981), Color(0xFF065F46), Icons.Default.Verified)
@@ -948,6 +1062,9 @@ private fun SubscriptionStatusBannerCard(
                 Text(
                     text = when {
                         verificationError != null -> stringResource(R.string.premium_sub_status_failed)
+                        status == SubscriptionStatus.PAYMENT_FAILED -> stringResource(R.string.premium_sub_status_payment_failed)
+                        status == SubscriptionStatus.TRIAL -> stringResource(R.string.premium_sub_status_trial)
+                        status == SubscriptionStatus.GRACE_PERIOD -> stringResource(R.string.premium_sub_status_grace)
                         isEntitled -> stringResource(R.string.premium_current_plan_prefix, activePlanTitle)
                         status == SubscriptionStatus.EXPIRED -> stringResource(R.string.premium_sub_status_expired)
                         else -> stringResource(R.string.premium_current_plan_prefix, stringResource(R.string.premium_sub_status_free))

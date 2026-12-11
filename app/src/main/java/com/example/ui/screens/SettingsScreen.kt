@@ -32,11 +32,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.services.LocalLlmConfig
-import com.example.services.LocalLlmService
 import com.example.ui.theme.LocalOnThemeChanged
 import com.example.ui.theme.LocalThemeMode
 import com.example.ui.viewmodels.AppViewModel
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -45,13 +43,17 @@ fun SettingsScreen(
     onNavigateToTutorial: () -> Unit,
     onNavigateToPremium: () -> Unit = {},
     onNavigateToHelpCenter: () -> Unit = {},
+    onNavigateToBugReport: () -> Unit = {},
+    authSession: com.example.firebase.FirebaseAccountSessionState = com.example.firebase.FirebaseAccountSessionState.Unauthenticated,
+    onNavigateToAuth: () -> Unit = {},
+    onNavigateToAccount: () -> Unit = {},
+    onNavigateToAdminDashboard: () -> Unit = {},
     viewModel: AppViewModel = viewModel()
 ) {
     val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
     val syncStatus by viewModel.syncStatus.collectAsState()
     val warningDays by viewModel.expiryWarningDays.collectAsState()
-    val isPremium by viewModel.isPremiumSubscribed.collectAsState()
+    val authUser = authSession as? com.example.firebase.FirebaseAccountSessionState.Authenticated
 
     var warningDaysInput by remember(warningDays) { mutableStateOf(warningDays.toString()) }
     var languageExpanded by remember { mutableStateOf(false) }
@@ -59,13 +61,6 @@ fun SettingsScreen(
 
     val currentThemeMode = LocalThemeMode.current
     val onThemeChanged = LocalOnThemeChanged.current
-
-    var hostUrl by remember { mutableStateOf(LocalLlmConfig.getHostUrl(context)) }
-    var modelName by remember { mutableStateOf(LocalLlmConfig.getModelName(context)) }
-    var isTestingLlmConnection by remember { mutableStateOf(false) }
-    var llmConnectionStatusMessage by remember { mutableStateOf<String?>(null) }
-    var llmConnectionSucceeded by remember { mutableStateOf<Boolean?>(null) }
-    val localLlmService = remember { LocalLlmService() }
 
     val appCompatLocales = AppCompatDelegate.getApplicationLocales().toLanguageTags()
     val currentLocale = if (appCompatLocales.isNotEmpty()) appCompatLocales else context.resources.configuration.locales[0].language
@@ -113,6 +108,74 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // 0. Account & Security Card
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_account_card"),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Outlined.AccountCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(34.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = authUser?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(R.string.account_profile_title),
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = authUser?.email ?: stringResource(R.string.account_sign_in_prompt_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { if (authUser != null) onNavigateToAccount() else onNavigateToAuth() },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("settings_account_button")
+                    ) {
+                        Text(
+                            text = if (authUser != null) stringResource(R.string.account_profile_title)
+                            else stringResource(R.string.account_open_auth_btn),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (authUser?.isAdmin == true) {
+                        OutlinedButton(
+                            onClick = {
+                                if (authUser.requiresPermanentEmailBinding) onNavigateToAuth()
+                                else onNavigateToAdminDashboard()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("settings_admin_dashboard_button")
+                        ) {
+                            Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(stringResource(R.string.admin_dashboard_title), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
             // 1. Near-Expiration Warning Period Configuration Card
             Card(
                 modifier = Modifier
@@ -341,7 +404,7 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth(0.85f)
                         ) {
                             DropdownMenuItem(
-                                text = { Text("العربية (Arabic)") },
+                                text = { Text("العربية") },
                                 onClick = { changeLanguage("ar"); languageExpanded = false }
                             )
                             DropdownMenuItem(
@@ -349,202 +412,12 @@ fun SettingsScreen(
                                 onClick = { changeLanguage("en"); languageExpanded = false }
                             )
                             DropdownMenuItem(
-                                text = { Text("Français (French)") },
+                                text = { Text("Français") },
                                 onClick = { changeLanguage("fr"); languageExpanded = false }
                             )
                             DropdownMenuItem(
-                                text = { Text("Deutsch (German)") },
+                                text = { Text("Deutsch") },
                                 onClick = { changeLanguage("de"); languageExpanded = false }
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Local LLM Configuration Card (Governed by Unified Premium Entitlement)
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_local_llm_card"),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isPremium)
-                        MaterialTheme.colorScheme.surfaceVariant
-                    else
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                ),
-                border = BorderStroke(
-                    1.dp,
-                    if (isPremium)
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
-                    else
-                        Color(0xFFF59E0B).copy(alpha = 0.6f)
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                Icons.Outlined.Dns,
-                                contentDescription = null,
-                                tint = if (isPremium) MaterialTheme.colorScheme.primary else Color(0xFFD97706),
-                                modifier = Modifier.size(34.dp)
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column {
-                                Text(
-                                    stringResource(R.string.local_llm_settings),
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                )
-                                Text(
-                                    stringResource(R.string.local_llm_desc),
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
-                                    )
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.width(8.dp))
-
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isPremium) Color(0xFFDCFCE7) else Color(0xFFFEF3C7))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                .testTag("settings_local_llm_entitlement_badge")
-                        ) {
-                            Text(
-                                text = if (isPremium) stringResource(R.string.badge_included_in_premium) else stringResource(R.string.badge_premium),
-                                fontSize = 10.sp,
-                                color = if (isPremium) Color(0xFF166534) else Color(0xFFB45309),
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    OutlinedTextField(
-                        value = hostUrl,
-                        onValueChange = {
-                            hostUrl = it
-                            LocalLlmConfig.saveConfig(context, hostUrl, modelName)
-                        },
-                        enabled = isPremium,
-                        label = { Text(stringResource(R.string.local_llm_host)) },
-                        placeholder = { Text("http://10.0.2.2:11434") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_local_llm_host_input"),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    OutlinedTextField(
-                        value = modelName,
-                        onValueChange = {
-                            modelName = it
-                            LocalLlmConfig.saveConfig(context, hostUrl, modelName)
-                        },
-                        enabled = isPremium,
-                        label = { Text(stringResource(R.string.local_llm_model)) },
-                        placeholder = { Text("llama3") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_local_llm_model_input"),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    if (isPremium) {
-                        Button(
-                            shape = RoundedCornerShape(12.dp),
-                            onClick = {
-                                LocalLlmConfig.saveConfig(context, hostUrl, modelName)
-                                isTestingLlmConnection = true
-                                llmConnectionStatusMessage = null
-                                coroutineScope.launch {
-                                    val connected = localLlmService.checkConnection(hostUrl)
-                                    llmConnectionSucceeded = connected
-                                    llmConnectionStatusMessage = if (connected) {
-                                        context.getString(R.string.connection_success)
-                                    } else {
-                                        context.getString(R.string.connection_failed)
-                                    }
-                                    isTestingLlmConnection = false
-                                }
-                            },
-                            enabled = !isTestingLlmConnection,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("settings_local_llm_test_button"),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary
-                            )
-                        ) {
-                            if (isTestingLlmConnection) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                            }
-                            Text(
-                                stringResource(R.string.test_connection),
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                        }
-
-                        if (!llmConnectionStatusMessage.isNullOrBlank()) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = llmConnectionStatusMessage ?: "",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (llmConnectionSucceeded == true) Color(0xFF15803D) else MaterialTheme.colorScheme.error,
-                                modifier = Modifier.testTag("settings_local_llm_status_text")
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = stringResource(R.string.settings_local_llm_included_notice),
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Button(
-                            shape = RoundedCornerShape(12.dp),
-                            onClick = onNavigateToPremium,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("settings_local_llm_upgrade_button"),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFFD97706)
-                            )
-                        ) {
-                            Icon(
-                                Icons.Default.WorkspacePremium,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(R.string.settings_upgrade_unlock_llm_btn),
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
@@ -589,6 +462,55 @@ fun SettingsScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                     ) {
                         Text(stringResource(R.string.tutorial_title), color = MaterialTheme.colorScheme.onPrimary)
+                    }
+                }
+            }
+
+            // Report a Bug / Technical Issue Card (الإبلاغ عن مشكلة)
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onNavigateToBugReport() }
+                    .testTag("settings_report_bug_card"),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Outlined.BugReport,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column {
+                            Text(
+                                stringResource(R.string.report_a_bug_title),
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            )
+                            Text(
+                                stringResource(R.string.report_a_bug_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Button(
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = onNavigateToBugReport,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_report_bug_button"),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                    ) {
+                        Icon(Icons.Outlined.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.report_a_bug_title), color = MaterialTheme.colorScheme.onPrimary)
                     }
                 }
             }
@@ -672,7 +594,7 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(12.dp))
                     Button(
                         shape = RoundedCornerShape(12.dp),
-                        onClick = { viewModel.syncWithCloud() },
+                        onClick = { viewModel.syncWithCloud(authUser?.uid) },
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
                     ) {

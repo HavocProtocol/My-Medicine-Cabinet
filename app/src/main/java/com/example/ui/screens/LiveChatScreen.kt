@@ -572,7 +572,32 @@ fun LiveChatScreen(
                                     clientIdempotencyKey = keyToUse
                                 )
                                 isSending = false
-                                result.onFailure { err ->
+                                result.onSuccess { sentMsg ->
+                                    runCatching {
+                                        val repo = com.example.firebase.FirebaseAccountRepository(context)
+                                        val currentUser = repo.auth.currentUser
+                                        if (currentUser != null) {
+                                            repo.upsertCloudSupportConversation(
+                                                com.example.firebase.CloudSupportConversationRecord(
+                                                    conversationId = sentMsg.conversationUid,
+                                                    userId = currentUser.uid,
+                                                    userReference = activeConversation?.userReference,
+                                                    status = "WAITING_FOR_SUPPORT",
+                                                    lastMessagePreview = sentMsg.messageText.take(120),
+                                                    createdAtMillis = activeConversation?.createdAt ?: sentMsg.createdAt,
+                                                    updatedAtMillis = sentMsg.updatedAt
+                                                )
+                                            )
+                                            repo.submitCloudSupportMessage(
+                                                conversationId = sentMsg.conversationUid,
+                                                messageId = "msg_${sentMsg.id}_${sentMsg.createdAt}",
+                                                senderName = currentUser.displayName ?: currentUser.email,
+                                                messageText = sentMsg.messageText,
+                                                createdAtMillis = sentMsg.createdAt
+                                            )
+                                        }
+                                    }
+                                }.onFailure { err ->
                                     bannerErrorMessage = err.message
                                 }
                             }

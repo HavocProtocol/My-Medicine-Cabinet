@@ -23,11 +23,10 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
+import com.example.safety.ExpiryService
 import com.example.ui.viewmodels.AppViewModel
 import java.io.File
 import java.io.FileOutputStream
-import java.text.SimpleDateFormat
-import java.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -187,14 +186,21 @@ fun PrintScreen(
 fun exportToCsv(context: Context, medicines: List<com.example.data.Medicine>, items: List<com.example.data.InventoryItem>) {
     val file = File(context.cacheDir, "medicines_inventory.csv")
     val writer = file.bufferedWriter()
-    writer.write("Trade Name,Scientific Name,Strength,Form,Quantity,Expiry Date,Storage Location\n")
-    val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+    val hTrade = context.getString(R.string.trade_name)
+    val hSci = context.getString(R.string.scientific_name)
+    val hStrength = context.getString(R.string.strength)
+    val hForm = context.getString(R.string.form_label)
+    val hQty = context.getString(R.string.remaining_quantity)
+    val hExpiry = context.getString(R.string.expiry_date)
+    val hStorage = context.getString(R.string.storage_location)
+    writer.write("\"$hTrade\",\"$hSci\",\"$hStrength\",\"$hForm\",\"$hQty\",\"$hExpiry\",\"$hStorage\"\n")
     for (med in medicines) {
         val item = items.find { it.medicineId == med.id }
-        val exp = item?.expiryDate?.let { sdf.format(Date(it)) } ?: ""
+        val exp = item?.expiryDate?.let { ExpiryService.formatExpiryMonthYear(it) } ?: ""
         val qty = item?.quantity ?: 0.0
-        val loc = item?.storageLocation ?: ""
-        writer.write("\"${med.tradeName}\",\"${med.scientificName ?: ""}\",\"${med.strength ?: ""}\",\"${med.form}\",\"$qty\",\"$exp\",\"$loc\"\n")
+        val loc = getLocalizedStorageLocation(item?.storageLocation, context)
+        val localizedForm = getLocalizedForm(med.form, context)
+        writer.write("\"${med.tradeName}\",\"${med.scientificName ?: ""}\",\"${med.strength ?: ""}\",\"$localizedForm\",\"$qty\",\"$exp\",\"$loc\"\n")
     }
     writer.close()
     shareFile(context, file, "text/csv")
@@ -203,13 +209,19 @@ fun exportToCsv(context: Context, medicines: List<com.example.data.Medicine>, it
 fun exportToPdf(context: Context, medicines: List<com.example.data.Medicine>, items: List<com.example.data.InventoryItem>) {
     val file = File(context.cacheDir, "medicines_inventory.txt")
     val fos = FileOutputStream(file)
-    val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-    val content = StringBuilder("--- Medicine Inventory Report ---\n\n")
+    val reportTitle = context.getString(R.string.export_print_title)
+    val notRecorded = context.getString(R.string.not_recorded)
+    val qtyLabel = context.getString(R.string.remaining_quantity)
+    val expLabel = context.getString(R.string.expiry_date)
+    val locLabel = context.getString(R.string.storage_location)
+    val content = StringBuilder("--- $reportTitle ---\n\n")
     for (med in medicines) {
         val item = items.find { it.medicineId == med.id }
-        val exp = item?.expiryDate?.let { sdf.format(Date(it)) } ?: "N/A"
-        content.append("• ${med.tradeName} (${med.scientificName ?: "N/A"})\n")
-        content.append("  Qty: ${item?.quantity ?: 0} | Expiry: $exp | Location: ${item?.storageLocation ?: "N/A"}\n\n")
+        val exp = item?.expiryDate?.let { ExpiryService.formatExpiryMonthYear(it) } ?: notRecorded
+        val loc = getLocalizedStorageLocation(item?.storageLocation, context).ifBlank { notRecorded }
+        val sci = med.scientificName?.takeIf { it.isNotBlank() } ?: notRecorded
+        content.append("• ${med.tradeName} ($sci)\n")
+        content.append("  $qtyLabel: ${item?.quantity ?: 0} | $expLabel: $exp | $locLabel: $loc\n\n")
     }
     fos.write(content.toString().toByteArray())
     fos.close()
@@ -223,5 +235,5 @@ fun shareFile(context: Context, file: File, mimeType: String) {
         putExtra(Intent.EXTRA_STREAM, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    context.startActivity(Intent.createChooser(intent, "Share File"))
+    context.startActivity(Intent.createChooser(intent, context.getString(R.string.share)))
 }

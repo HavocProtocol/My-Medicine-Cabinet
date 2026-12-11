@@ -503,10 +503,10 @@ class MedicationScheduleTest {
      */
     @Test
     fun scenario10_activeMedicineExpiresLaterAutomaticallySuspendsScheduleAndBlocksDoses() = runBlocking {
-        val day0 = System.currentTimeMillis()
-        val day0Iso = MedicationScheduleEngine.millisToLocalDateIso(day0)
-        // Medicine expires in 2 days
-        val expiryMillis = day0 + 2 * oneDayMillis
+        // Pin day0 to Oct 28, 2026; expiry is 11/2026 (2026-11-01, 4 days later)
+        val day0Iso = "2026-10-28"
+        val day0 = MedicationScheduleEngine.combineDateAndTimeToMillis(day0Iso, "08:00")!!
+        val expiryMillis = MedicationScheduleEngine.combineDateAndTimeToMillis("2026-11-01", "00:00", TimeZone.getTimeZone("UTC"))!!
         val (medId, invId) = insertCabinetMedicine("ShortShelfLifeDrops", expiryMillis)
 
         val created = repository.createSchedule(
@@ -528,9 +528,9 @@ class MedicationScheduleTest {
 
         assertEquals(ScheduleStatus.ACTIVE.key, created.status)
 
-        // Advance time to 4 days later (past the expiration date)
-        val day4Millis = day0 + 4 * oneDayMillis
-        val blockedList = repository.evaluateAndEnforceExpiryProtection("user_1", nowMillis = day4Millis)
+        // Advance time into November 2026 (on/after 1st of expiry month)
+        val nov2Millis = MedicationScheduleEngine.combineDateAndTimeToMillis("2026-11-02", "09:00")!!
+        val blockedList = repository.evaluateAndEnforceExpiryProtection("user_1", nowMillis = nov2Millis)
         assertEquals(1, blockedList.size)
 
         val reloaded = dao.getScheduleById(created.id, "user_1")!!
@@ -547,9 +547,9 @@ class MedicationScheduleTest {
      */
     @Test
     fun scenario11_preventBypassingExpiryProtectionViaEditOrResume() = runBlocking {
-        val day0 = System.currentTimeMillis()
-        val day0Iso = MedicationScheduleEngine.millisToLocalDateIso(day0)
-        val expiryMillis = day0 + 2 * oneDayMillis
+        val day0Iso = "2026-10-28"
+        val day0 = MedicationScheduleEngine.combineDateAndTimeToMillis(day0Iso, "08:00")!!
+        val expiryMillis = MedicationScheduleEngine.combineDateAndTimeToMillis("2026-11-01", "00:00", TimeZone.getTimeZone("UTC"))!!
         val (medId, invId) = insertCabinetMedicine("EyeDrops", expiryMillis)
 
         val sched = repository.createSchedule(
@@ -569,8 +569,8 @@ class MedicationScheduleTest {
             nowMillis = day0
         ).getOrThrow()
 
-        // Fast-forward past expiry
-        val afterExpiryMillis = day0 + 5 * oneDayMillis
+        // Fast-forward into expiry month (Nov 2026 -> expired on 1st of month)
+        val afterExpiryMillis = MedicationScheduleEngine.combineDateAndTimeToMillis("2026-11-02", "10:00")!!
         repository.evaluateAndEnforceExpiryProtection("user_1", nowMillis = afterExpiryMillis)
 
         // Attempt 1: Try to resume the expired schedule
@@ -840,5 +840,109 @@ class MedicationScheduleTest {
         assertEquals("500 mg", created.strength)
         assertEquals("Tablets", created.formulation)
         assertEquals(1, dao.getAllMedicines().first().size)
+    }
+
+    /**
+     * Scenario 17: Verifying Every X hours, Every X days, Weekly, and As-Needed (PRN) schedules + on-demand dose logging.
+     */
+    @Test
+    fun scenario17_flexibleDosageFrequenciesAndAsNeededLogging() = runBlocking {
+        val startIso = "2026-10-01"
+        val now = MedicationScheduleEngine.combineDateAndTimeToMillis(startIso, "08:00")!!
+        val validExpiry = MedicationScheduleEngine.combineDateAndTimeToMillis("2028-03-01", "00:00", TimeZone.getTimeZone("UTC"))!!
+
+        // 1. Every 8 hours starting 08:00 -> generates chronologically sorted 00:00, 08:00, 16:00
+        val hourlySlots = MedicationScheduleEngine.generateHourlyTimeSlots("08:00", 8, 1.0, "tablet")
+        assertEquals(listOf("00:00", "08:00", "16:00"), hourlySlots.map { it.timeHm })
+
+        val (medHourly, invHourly) = insertCabinetMedicine("Amoxicillin8h", validExpiry)
+        val hourlySched = repository.createSchedule(
+            ScheduleDraftInput(
+                userId = "user_1",
+                medicineId = medHourly,
+                inventoryItemId = invHourly,
+                medicineName = "Amoxicillin8h",
+                defaultDosage = 1.0,
+                dosageUnit = "tablet",
+                startDateIso = startIso,
+                frequency = ScheduleFrequency.EVERY_X_HOURS,
+                intervalHours = 8,
+                timeSlots = hourlySlots,
+                recordedExpiryDateMillis = validExpiry
+            ),
+            nowMillis = now
+        ).getOrThrow()
+        assertEquals(8, hourlySched.intervalHours)
+        assertEquals(3, dao.getDoseRecordsForDateSnapshot("user_1", startIso).count { it.scheduleId == hourlySched.id })
+
+        // 2. Every 2 days -> matches day 0 and day 2, skips day 1
+        val (med2Days, inv2Days) = insertCabinetMedicine("VitaminD_2d", validExpiry)
+        val every2DaysSched = repository.createSchedule(
+            ScheduleDraftInput(
+                userId = "user_1",
+                medicineId = med2Days,
+                inventoryItemId = inv2Days,
+                medicineName = "VitaminD_2d",
+                defaultDosage = 1.0,
+                dosageUnit = "capsule",
+                startDateIso = startIso,
+                frequency = ScheduleFrequency.INTERVAL_DAYS,
+                intervalDays = 2,
+                timeSlots = listOf(ScheduledTimeSlot("09:00", 1.0, "capsule")),
+                recordedExpiryDateMillis = validExpiry
+            ),
+            nowMillis = now
+        ).getOrThrow()
+        repository.ensureOccurrencesGeneratedForRange("user_1", startIso, 4, nowMillis = now)
+        assertEquals(1, dao.getDoseRecordsForDateSnapshot("user_1", "2026-10-01").count { it.scheduleId == every2DaysSched.id })
+        assertEquals(0, dao.getDoseRecordsForDateSnapshot("user_1", "2026-10-02").count { it.scheduleId == every2DaysSched.id })
+        assertEquals(1, dao.getDoseRecordsForDateSnapshot("user_1", "2026-10-03").count { it.scheduleId == every2DaysSched.id })
+
+        // 3. Weekly (every 2 weeks -> 14-day step)
+        val (medWeekly, invWeekly) = insertCabinetMedicine("BiWeeklyMed", validExpiry)
+        val weeklySched = repository.createSchedule(
+            ScheduleDraftInput(
+                userId = "user_1",
+                medicineId = medWeekly,
+                inventoryItemId = invWeekly,
+                medicineName = "BiWeeklyMed",
+                defaultDosage = 1.0,
+                dosageUnit = "tablet",
+                startDateIso = startIso,
+                frequency = ScheduleFrequency.WEEKLY,
+                intervalDays = 14,
+                timeSlots = listOf(ScheduledTimeSlot("10:00", 1.0, "tablet")),
+                recordedExpiryDateMillis = validExpiry
+            ),
+            nowMillis = now
+        ).getOrThrow()
+        assertTrue(MedicationScheduleEngine.isScheduleMatchingDate(weeklySched, "2026-10-01"))
+        assertFalse(MedicationScheduleEngine.isScheduleMatchingDate(weeklySched, "2026-10-08"))
+        assertTrue(MedicationScheduleEngine.isScheduleMatchingDate(weeklySched, "2026-10-15"))
+
+        // 4. As Needed (PRN) -> no scheduled reminders, on-demand logging records TAKEN & deducts stock
+        val (medPrn, invPrn) = insertCabinetMedicine("IbuprofenPRN", validExpiry, quantity = 10.0)
+        val prnSched = repository.createSchedule(
+            ScheduleDraftInput(
+                userId = "user_1",
+                medicineId = medPrn,
+                inventoryItemId = invPrn,
+                medicineName = "IbuprofenPRN",
+                defaultDosage = 1.0,
+                dosageUnit = "tablet",
+                startDateIso = startIso,
+                frequency = ScheduleFrequency.AS_NEEDED,
+                timeSlots = emptyList(),
+                autoDeductInventory = true,
+                recordedExpiryDateMillis = validExpiry
+            ),
+            nowMillis = now
+        ).getOrThrow()
+        assertFalse(prnSched.remindersEnabled)
+        assertEquals(0, dao.getDoseRecordsForDateSnapshot("user_1", startIso).count { it.scheduleId == prnSched.id })
+
+        val logged = repository.logAsNeededDose(prnSched.id, "user_1", nowMillis = now).getOrThrow()
+        assertEquals(DoseStatus.TAKEN.key, logged.status)
+        assertEquals(9.0, dao.getInventoryItemById(invPrn)!!.quantity, 0.001)
     }
 }

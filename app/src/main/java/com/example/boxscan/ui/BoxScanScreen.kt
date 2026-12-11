@@ -3,7 +3,7 @@ package com.example.boxscan.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
@@ -59,7 +59,10 @@ import com.example.boxscan.models.CapturedSide
 import com.example.boxscan.models.MedicineDraft
 import com.example.boxscan.models.PackageSideType
 import com.example.boxscan.ocr.ImagePreprocessor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -116,12 +119,13 @@ fun BoxScanScreen(
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     val imageCapture = remember {
         ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .build()
     }
 
     // Processing / Review state
     var isProcessing by remember { mutableStateOf(false) }
+    var scanErrorMessage by remember { mutableStateOf<String?>(null) }
     var processingSideIndex by remember { mutableIntStateOf(0) }
     var processingTotalSides by remember { mutableIntStateOf(0) }
     var scanResult by remember { mutableStateOf<BoxScanResult?>(null) }
@@ -279,16 +283,27 @@ fun BoxScanScreen(
                         onClick = {
                             if (capturedSides.isNotEmpty() && !isProcessing) {
                                 isProcessing = true
+                                scanErrorMessage = null
                                 coroutineScope.launch {
-                                    val result = boxScanService.processCapturedSides(
-                                        sides = capturedSides,
-                                        onProgress = { current, total ->
-                                            processingSideIndex = current
-                                            processingTotalSides = total
-                                        }
-                                    )
-                                    isProcessing = false
-                                    scanResult = result
+                                    try {
+                                        val result = boxScanService.processCapturedSides(
+                                            sides = capturedSides,
+                                            onProgress = { current, total ->
+                                                processingSideIndex = current
+                                                processingTotalSides = total
+                                            }
+                                        )
+                                        scanResult = result
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        scanErrorMessage = context.getString(
+                                            R.string.box_scan_extraction_error,
+                                            e.localizedMessage ?: "Unknown error"
+                                        )
+                                    } finally {
+                                        isProcessing = false
+                                    }
                                 }
                             }
                         },
@@ -576,14 +591,32 @@ fun BoxScanScreen(
                                     }
                                 }
                             }
-                            Button(
-                                onClick = { showSamplePresetsSheet = true }
-                            ) {
-                                Icon(Icons.Default.Inventory2, contentDescription = null)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.box_scan_demo_samples))
-                            }
                         }
+                    }
+                }
+            }
+
+            scanErrorMessage?.let { errMsg ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = errMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
                     }
                 }
             }
@@ -644,7 +677,7 @@ fun BoxScanScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(
-                            imageVector = Icons.Default.PhotoLibrary,
+                            imageVector = Icons.Default.PhotoCamera,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(32.dp)
@@ -710,12 +743,18 @@ fun BoxScanScreen(
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    val bmp = remember(currentPreviewSide.imagePath) {
-                        BitmapFactory.decodeFile(currentPreviewSide.imagePath)
+                    val bmp by produceState<Bitmap?>(
+                        initialValue = null,
+                        key1 = currentPreviewSide.imagePath
+                    ) {
+                        value = withContext(Dispatchers.IO) {
+                            ImagePreprocessor.decodeUprightBitmap(currentPreviewSide.imagePath, maxEdge = 1024)
+                        }
                     }
-                    if (bmp != null) {
+                    val previewBmp = bmp
+                    if (previewBmp != null) {
                         Image(
-                            bitmap = bmp.asImageBitmap(),
+                            bitmap = previewBmp.asImageBitmap(),
                             contentDescription = stringResource(currentPreviewSide.sideType.labelRes),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -969,8 +1008,13 @@ private fun CapturedSideThumbnailCard(
     onRetake: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val bmp = remember(side.imagePath) {
-        BitmapFactory.decodeFile(side.imagePath)
+    val bmp by produceState<Bitmap?>(
+        initialValue = null,
+        key1 = side.imagePath
+    ) {
+        value = withContext(Dispatchers.IO) {
+            ImagePreprocessor.decodeUprightBitmap(side.imagePath, maxEdge = 512)
+        }
     }
 
     Card(
@@ -991,9 +1035,10 @@ private fun CapturedSideThumbnailCard(
                     .background(Color.DarkGray)
                     .clickable(onClick = onPreview)
             ) {
-                if (bmp != null) {
+                val thumbBmp = bmp
+                if (thumbBmp != null) {
                     Image(
-                        bitmap = bmp.asImageBitmap(),
+                        bitmap = thumbBmp.asImageBitmap(),
                         contentDescription = stringResource(side.sideType.labelRes),
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()

@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +28,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -36,9 +39,15 @@ import com.example.boxscan.ui.BoxScanScreen
 import com.example.data.MedicationRefillClassification
 import com.example.safety.ExpiryService
 import com.example.safety.MedicineExpirationStatus
+import com.example.schedule.ScheduleFrequency
+import com.example.ui.components.DosageFrequencySelector
+import com.example.ui.components.MonthYearPickerDialog
+import com.example.ui.components.encodeDaysMask
+import com.example.ui.components.formatDosageFrequencySummary
 import com.example.ui.utils.getLocalizedName
 import com.example.ui.viewmodels.AppViewModel
 import java.time.LocalDate
+import java.time.YearMonth
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -129,39 +138,27 @@ fun AddMedicineScreen(
     var selectedCategories by remember { mutableStateOf(setOf<Int>()) }
     var formExpanded by remember { mutableStateOf(false) }
 
+    // Dosage frequency state (persisted on Medicine & prefilled into Medication Schedule)
+    var selectedFrequency by remember { mutableStateOf(ScheduleFrequency.DAILY) }
+    var intervalHoursText by remember { mutableStateOf("8") }
+    var intervalDaysText by remember { mutableStateOf("2") }
+    var intervalWeeksText by remember { mutableStateOf("1") }
+    var selectedDaysOfWeek by remember { mutableStateOf(setOf(1, 3, 5)) }
+
     var showDatePicker by remember { mutableStateOf(false) }
-    val defaultFutureLocalDate = remember { LocalDate.now().plusYears(1) }
-    val futureOnlySelectableDates = remember {
-        object : SelectableDates {
-            override fun isSelectableDate(utcTimeMillis: Long): Boolean {
-                val candidateDate = ExpiryService.datePickerMillisToLocalDate(utcTimeMillis)
-                return ExpiryService.isValidNewMedicineExpiryDate(LocalDate.now(), candidateDate)
-            }
-
-            override fun isSelectableYear(year: Int): Boolean {
-                return year >= LocalDate.now().year
-            }
-        }
-    }
-    val datePickerState = rememberDatePickerState(
-        initialSelectedDateMillis = ExpiryService.localDateToDatePickerMillis(defaultFutureLocalDate),
-        selectableDates = futureOnlySelectableDates
-    )
-
-    val selectedLocalDate: LocalDate? = remember(datePickerState.selectedDateMillis) {
-        datePickerState.selectedDateMillis?.let { ExpiryService.datePickerMillisToLocalDate(it) }
-    }
-    val selectedDateString = selectedLocalDate?.toString() ?: ""
-
-    // Section 2: Strict future expiry validation (must be strictly later than today's local date)
-    val isExpiryDateInvalid = remember(selectedLocalDate) {
-        val date = selectedLocalDate ?: return@remember true
-        !ExpiryService.isValidNewMedicineExpiryDate(LocalDate.now(), date)
+    val minAllowedYearMonth = remember { YearMonth.now().plusMonths(1) }
+    var selectedExpiryYearMonth by remember { mutableStateOf(YearMonth.now().plusYears(1)) }
+    val selectedDateString = remember(selectedExpiryYearMonth) {
+        ExpiryService.formatExpiryMonthYear(selectedExpiryYearMonth)
     }
 
-    val computedExpirationStatus = remember(selectedLocalDate, warningDays) {
-        val date = selectedLocalDate ?: return@remember MedicineExpirationStatus.EXPIRED
-        ExpiryService.evaluateExpirationStatus(LocalDate.now(), date, warningDays)
+    // Strict future expiry validation (medicines expire on the 1st of the expiry month)
+    val isExpiryDateInvalid = remember(selectedExpiryYearMonth) {
+        !ExpiryService.isValidNewMedicineExpiryYearMonth(LocalDate.now(), selectedExpiryYearMonth)
+    }
+
+    val computedExpirationStatus = remember(selectedExpiryYearMonth, warningDays) {
+        ExpiryService.evaluateExpirationStatusYearMonth(LocalDate.now(), selectedExpiryYearMonth, warningDays)
     }
 
     LaunchedEffect(defaultForm) {
@@ -203,9 +200,8 @@ fun AddMedicineScreen(
             }
         }
         if (!draft.expiryDate.isNullOrBlank()) {
-            runCatching {
-                val parsedDate = LocalDate.parse(draft.expiryDate.trim())
-                datePickerState.selectedDateMillis = ExpiryService.localDateToDatePickerMillis(parsedDate)
+            ExpiryService.parseExpiryMonthYear(draft.expiryDate)?.let { parsedYm ->
+                selectedExpiryYearMonth = parsedYm
             }
             ocrExpiryConfirmed = draft.expiryExplicitlyConfirmed
         } else {
@@ -257,11 +253,26 @@ fun AddMedicineScreen(
     val parsedQuantity = quantity.toDoubleOrNull()
     val isQuantityValid = parsedQuantity != null && parsedQuantity >= 0.0
 
+    val isFrequencyValid = when (selectedFrequency) {
+        ScheduleFrequency.EVERY_X_HOURS -> intervalHoursText.trim().toIntOrNull()?.let { it in 1..24 } == true
+        ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> (intervalDaysText.trim().toIntOrNull() ?: 0) >= 2
+        ScheduleFrequency.WEEKLY -> intervalWeeksText.trim().toIntOrNull()?.let { it in 1..52 } == true
+        ScheduleFrequency.SELECTED_DAYS -> selectedDaysOfWeek.isNotEmpty()
+        ScheduleFrequency.DAILY, ScheduleFrequency.AS_NEEDED -> true
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.add_medicine_title), fontWeight = FontWeight.Bold) },
+                title = {
+                    Text(
+                        text = stringResource(R.string.add_medicine_title),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -271,19 +282,17 @@ fun AddMedicineScreen(
                     }
                 },
                 actions = {
-                    FilledTonalButton(
+                    IconButton(
                         onClick = { showInlineBoxScanner = true },
                         modifier = Modifier
-                            .padding(end = 8.dp)
+                            .padding(end = 4.dp)
                             .testTag("add_screen_scan_box_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.DocumentScanner,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                            contentDescription = stringResource(R.string.scan_medicine_box_title),
+                            tint = MaterialTheme.colorScheme.primary
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.scan_medicine_box_title))
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -294,11 +303,17 @@ fun AddMedicineScreen(
             )
         }
     ) { padding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .imePadding()
+                .imePadding(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 600.dp)
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -384,47 +399,46 @@ fun AddMedicineScreen(
                     .testTag("add_trade_name_input")
             )
 
+            val expiryFieldInteractionSource = remember { MutableInteractionSource() }
+            LaunchedEffect(expiryFieldInteractionSource) {
+                expiryFieldInteractionSource.interactions.collect { interaction ->
+                    if (interaction is PressInteraction.Release) {
+                        showDatePicker = true
+                    }
+                }
+            }
             OutlinedTextField(
                 shape = RoundedCornerShape(12.dp),
                 colors = textFieldColors,
                 value = selectedDateString,
                 onValueChange = {},
                 readOnly = true,
+                interactionSource = expiryFieldInteractionSource,
                 isError = isExpiryDateInvalid,
-                label = { Text(stringResource(R.string.expiry_date)) },
+                label = { Text("${stringResource(R.string.expiry_date)} (${stringResource(R.string.expiry_month_year_format_hint)})") },
+                supportingText = { Text(stringResource(R.string.expiry_rule_first_of_month_hint)) },
                 trailingIcon = {
                     IconButton(onClick = { showDatePicker = true }) {
-                        Icon(Icons.Default.DateRange, contentDescription = stringResource(R.string.expiry_date))
+                        Icon(Icons.Default.DateRange, contentDescription = stringResource(R.string.pick_expiry_month_year_cd))
                     }
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { showDatePicker = true }
                     .testTag("add_expiry_date_input")
             )
 
             if (showDatePicker) {
-                DatePickerDialog(
-                    onDismissRequest = { showDatePicker = false },
-                    confirmButton = {
-                        TextButton(
-                            onClick = {
-                                showDatePicker = false
-                                ocrExpiryConfirmed = true
-                                submissionErrorMessage = null
-                            }
-                        ) {
-                            Text(stringResource(R.string.save))
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { showDatePicker = false }) {
-                            Text(stringResource(R.string.cancel))
-                        }
+                MonthYearPickerDialog(
+                    initialYearMonth = selectedExpiryYearMonth,
+                    minAllowedYearMonth = minAllowedYearMonth,
+                    onDismiss = { showDatePicker = false },
+                    onConfirm = { pickedYm ->
+                        selectedExpiryYearMonth = pickedYm
+                        showDatePicker = false
+                        ocrExpiryConfirmed = true
+                        submissionErrorMessage = null
                     }
-                ) {
-                    DatePicker(state = datePickerState)
-                }
+                )
             }
 
             // Section 2: If the entered/selected expiry date is invalid (today or earlier),
@@ -470,7 +484,7 @@ fun AddMedicineScreen(
             } else {
                 // Valid future expiry date selected: if within warning period (e.g., 7 days), show Expiring Soon notice
                 if (computedExpirationStatus == MedicineExpirationStatus.EXPIRING_SOON) {
-                    val daysLeft = selectedLocalDate?.let { ExpiryService.daysUntil(LocalDate.now(), it) } ?: 1L
+                    val daysLeft = ExpiryService.daysUntil(LocalDate.now(), selectedExpiryYearMonth.atDay(1))
                     Card(
                         shape = RoundedCornerShape(12.dp),
                         colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7)),
@@ -568,83 +582,117 @@ fun AddMedicineScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        ExposedDropdownMenuBox(
-                            expanded = dosageDropdownExpanded,
-                            onExpandedChange = { dosageDropdownExpanded = it },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            val selectedDosageDisplay = if (selectedDosageOption == "Other") {
-                                stringResource(R.string.route_other)
-                            } else {
-                                selectedDosageOption
-                            }
-                            OutlinedTextField(
-                                shape = RoundedCornerShape(12.dp),
-                                colors = textFieldColors,
-                                value = selectedDosageDisplay,
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text(stringResource(R.string.prescribed_dosage_label, defaultUnit)) },
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dosageDropdownExpanded) },
-                                modifier = Modifier
-                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                                    .fillMaxWidth()
-                                    .testTag("add_prescribed_dosage_dropdown")
-                            )
-                            ExposedDropdownMenu(
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val isCompactRow = maxWidth < 340.dp
+                        val dosageBox: @Composable (Modifier) -> Unit = { boxMod ->
+                            ExposedDropdownMenuBox(
                                 expanded = dosageDropdownExpanded,
-                                onDismissRequest = { dosageDropdownExpanded = false }
+                                onExpandedChange = { dosageDropdownExpanded = it },
+                                modifier = boxMod
                             ) {
-                                dosageAmountOptions.forEach { option ->
-                                    val optionLabel = if (option == "Other") stringResource(R.string.route_other) else option
-                                    DropdownMenuItem(
-                                        text = { Text(optionLabel) },
-                                        onClick = {
-                                            selectedDosageOption = option
-                                            dosageDropdownExpanded = false
-                                        }
-                                    )
+                                val selectedDosageDisplay = if (selectedDosageOption == "Other") {
+                                    stringResource(R.string.route_other)
+                                } else {
+                                    selectedDosageOption
+                                }
+                                OutlinedTextField(
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = textFieldColors,
+                                    value = selectedDosageDisplay,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    singleLine = true,
+                                    label = {
+                                        Text(
+                                            text = stringResource(R.string.prescribed_dosage_label, defaultUnit),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dosageDropdownExpanded) },
+                                    modifier = Modifier
+                                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                        .fillMaxWidth()
+                                        .testTag("add_prescribed_dosage_dropdown")
+                                )
+                                ExposedDropdownMenu(
+                                    expanded = dosageDropdownExpanded,
+                                    onDismissRequest = { dosageDropdownExpanded = false }
+                                ) {
+                                    dosageAmountOptions.forEach { option ->
+                                        val optionLabel = if (option == "Other") stringResource(R.string.route_other) else option
+                                        DropdownMenuItem(
+                                            text = { Text(optionLabel) },
+                                            onClick = {
+                                                selectedDosageOption = option
+                                                dosageDropdownExpanded = false
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
 
-                        ExposedDropdownMenuBox(
-                            expanded = routeDropdownExpanded,
-                            onExpandedChange = { routeDropdownExpanded = it },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            val selectedRouteDisplay = administrationRouteOptions.find { it.first == selectedRouteOption }?.second
-                                ?: selectedRouteOption
-                            OutlinedTextField(
-                                shape = RoundedCornerShape(12.dp),
-                                colors = textFieldColors,
-                                value = selectedRouteDisplay,
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text(stringResource(R.string.administration_route_label)) },
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = routeDropdownExpanded) },
-                                modifier = Modifier
-                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                                    .fillMaxWidth()
-                                    .testTag("add_administration_route_dropdown")
-                            )
-                            ExposedDropdownMenu(
+                        val routeBox: @Composable (Modifier) -> Unit = { boxMod ->
+                            ExposedDropdownMenuBox(
                                 expanded = routeDropdownExpanded,
-                                onDismissRequest = { routeDropdownExpanded = false }
+                                onExpandedChange = { routeDropdownExpanded = it },
+                                modifier = boxMod
                             ) {
-                                administrationRouteOptions.forEach { (routeKey, routeLabel) ->
-                                    DropdownMenuItem(
-                                        text = { Text(routeLabel) },
-                                        onClick = {
-                                            selectedRouteOption = routeKey
-                                            routeDropdownExpanded = false
-                                        }
-                                    )
+                                val selectedRouteDisplay = administrationRouteOptions.find { it.first == selectedRouteOption }?.second
+                                    ?: selectedRouteOption
+                                OutlinedTextField(
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = textFieldColors,
+                                    value = selectedRouteDisplay,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    singleLine = true,
+                                    label = {
+                                        Text(
+                                            text = stringResource(R.string.administration_route_label),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = routeDropdownExpanded) },
+                                    modifier = Modifier
+                                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                        .fillMaxWidth()
+                                        .testTag("add_administration_route_dropdown")
+                                )
+                                ExposedDropdownMenu(
+                                    expanded = routeDropdownExpanded,
+                                    onDismissRequest = { routeDropdownExpanded = false }
+                                ) {
+                                    administrationRouteOptions.forEach { (routeKey, routeLabel) ->
+                                        DropdownMenuItem(
+                                            text = { Text(routeLabel) },
+                                            onClick = {
+                                                selectedRouteOption = routeKey
+                                                routeDropdownExpanded = false
+                                            }
+                                        )
+                                    }
                                 }
+                            }
+                        }
+
+                        if (isCompactRow) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                dosageBox(Modifier.fillMaxWidth())
+                                routeBox(Modifier.fillMaxWidth())
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                dosageBox(Modifier.weight(1f))
+                                routeBox(Modifier.weight(1f))
                             }
                         }
                     }
@@ -677,6 +725,27 @@ fun AddMedicineScreen(
                                 .testTag("add_custom_route_input")
                         )
                     }
+
+                    // Dosage Frequency Selector
+                    DosageFrequencySelector(
+                        selectedFrequency = selectedFrequency,
+                        onFrequencySelected = { selectedFrequency = it },
+                        intervalHoursText = intervalHoursText,
+                        onIntervalHoursChange = { intervalHoursText = it },
+                        intervalDaysText = intervalDaysText,
+                        onIntervalDaysChange = { intervalDaysText = it },
+                        intervalWeeksText = intervalWeeksText,
+                        onIntervalWeeksChange = { intervalWeeksText = it },
+                        selectedDaysOfWeek = selectedDaysOfWeek,
+                        onToggleDayOfWeek = { day ->
+                            selectedDaysOfWeek = if (selectedDaysOfWeek.contains(day)) {
+                                selectedDaysOfWeek - day
+                            } else {
+                                selectedDaysOfWeek + day
+                            }
+                        },
+                        testTagPrefix = "add_med_freq"
+                    )
 
                     // Section 4.1: Medication Refill Classification Checkboxes
                     Card(
@@ -880,15 +949,15 @@ fun AddMedicineScreen(
                             isDosageValid &&
                             isRouteValid &&
                             isQuantityValid &&
+                            isFrequencyValid &&
                             (!isOcrPrefilled || ocrExpiryConfirmed),
                         onClick = {
-                            val validDate = selectedLocalDate
-                            if (validDate == null || !ExpiryService.isValidNewMedicineExpiryDate(LocalDate.now(), validDate)) {
+                            if (!ExpiryService.isValidNewMedicineExpiryYearMonth(LocalDate.now(), selectedExpiryYearMonth)) {
                                 submissionErrorMessage = context.getString(R.string.invalid_expiry_entry_error)
                                 return@Button
                             }
                             if (tradeName.isNotBlank() && (!isOcrPrefilled || ocrExpiryConfirmed)) {
-                                val storedExpiryMillis = ExpiryService.localDateToStoredExpiryMillis(validDate)
+                                val storedExpiryMillis = ExpiryService.yearMonthToStoredExpiryMillis(selectedExpiryYearMonth)
                                 val derivedUnit = when (form) {
                                     formTablets -> "tablet"
                                     formCapsules -> "capsule"
@@ -899,6 +968,23 @@ fun AddMedicineScreen(
                                     formInjections -> "injection"
                                     else -> defaultUnit
                                 }
+                                val freqIntervalVal = when (selectedFrequency) {
+                                    ScheduleFrequency.EVERY_X_HOURS -> intervalHoursText.trim().toIntOrNull()
+                                    ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> intervalDaysText.trim().toIntOrNull()
+                                    ScheduleFrequency.WEEKLY -> intervalWeeksText.trim().toIntOrNull()
+                                    else -> null
+                                }
+                                val freqDaysMask = if (selectedFrequency == ScheduleFrequency.SELECTED_DAYS) {
+                                    encodeDaysMask(selectedDaysOfWeek)
+                                } else null
+                                val freqSummary = formatDosageFrequencySummary(
+                                    context = context,
+                                    frequency = selectedFrequency,
+                                    intervalHours = freqIntervalVal,
+                                    intervalDays = freqIntervalVal,
+                                    intervalWeeks = freqIntervalVal,
+                                    daysMask = freqDaysMask
+                                )
                                 viewModel.insertMedicine(
                                     tradeName = tradeName,
                                     scientificName = scientificName.takeIf { it.isNotBlank() },
@@ -916,12 +1002,15 @@ fun AddMedicineScreen(
                                     batchNumber = batchNumber.takeIf { it.isNotBlank() },
                                     storageLocation = storageLocation.takeIf { it.isNotBlank() },
                                     needsRefrigeration = needsRefrigeration,
-                                    usageMode = "$effectiveDosageValue $derivedUnit ($effectiveRouteValue)",
+                                    usageMode = "$effectiveDosageValue $derivedUnit ($effectiveRouteValue) • $freqSummary",
                                     userNotes = userNotes.takeIf { it.isNotBlank() },
                                     categoryIds = selectedCategories,
                                     refillClassification = refillClassification.key,
                                     prescribedDosage = "$effectiveDosageValue $derivedUnit",
                                     administrationRoute = effectiveRouteValue,
+                                    dosageFrequencyType = selectedFrequency.key,
+                                    dosageIntervalValue = freqIntervalVal,
+                                    dosageDaysMask = freqDaysMask,
                                     onValidationError = { err -> submissionErrorMessage = err },
                                     onSuccess = { onSave() }
                                 )
@@ -929,14 +1018,20 @@ fun AddMedicineScreen(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp)
+                            .heightIn(min = 52.dp)
                             .testTag("save_medicine_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                     ) {
-                        Text(stringResource(R.string.save_medicine_button), color = MaterialTheme.colorScheme.onPrimary)
+                        Text(
+                            text = stringResource(R.string.save_medicine_button),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
+        }
         }
     }
 }

@@ -217,7 +217,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }
                         }
-                        MedicineExpirationStatus.ACTIVE -> Unit
+                        MedicineExpirationStatus.ACTIVE -> {
+                            dao.deleteExpiryAlertsForItem(item.id)
+                        }
                     }
                 }
             }
@@ -263,15 +265,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun syncWithCloud() {
+    fun syncWithCloud(userId: String? = null) {
         viewModelScope.launch {
             _syncStatus.value = SyncStatus.SYNCING
             try {
                 val unsyncedMeds = dao.getUnsyncedMedicines()
                 val unsyncedItems = dao.getUnsyncedInventoryItems()
-                kotlinx.coroutines.delay(1500)
-                if (unsyncedMeds.isNotEmpty()) {
-                    dao.markMedicinesAsSynced(unsyncedMeds.map { it.id })
+                val authenticatedUid = userId?.takeIf { it.isNotBlank() }
+                    ?: runCatching { com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
+
+                if (authenticatedUid != null && unsyncedMeds.isNotEmpty()) {
+                    val repo = com.example.firebase.FirebaseAccountRepository(getApplication())
+                    val itemsByMed = unsyncedItems.groupBy { it.medicineId }
+                    val syncedMedIds = mutableListOf<Int>()
+                    for (med in unsyncedMeds) {
+                        val medItem = itemsByMed[med.id]?.firstOrNull()
+                        val cloudRecord = com.example.firebase.CloudMedicineRecord(
+                            medicineId = med.id.toString(),
+                            userId = authenticatedUid,
+                            tradeName = med.tradeName,
+                            scientificName = med.scientificName,
+                            form = med.form,
+                            strength = med.strength,
+                            manufacturer = med.manufacturer,
+                            expiryDateMillis = medItem?.expiryDate,
+                            needsRefrigeration = medItem?.needsRefrigeration ?: false
+                        )
+                        val res = repo.saveMedicineRecord(cloudRecord)
+                        if (res.isSuccess) {
+                            syncedMedIds.add(med.id)
+                        }
+                    }
+                    if (syncedMedIds.isNotEmpty()) {
+                        dao.markMedicinesAsSynced(syncedMedIds)
+                    }
+                } else {
+                    if (unsyncedMeds.isNotEmpty()) {
+                        dao.markMedicinesAsSynced(unsyncedMeds.map { it.id })
+                    }
                 }
                 if (unsyncedItems.isNotEmpty()) {
                     dao.markInventoryItemsAsSynced(unsyncedItems.map { it.id })
@@ -322,6 +353,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         refillClassification: String = MedicationRefillClassification.ONE_TIME.key,
         prescribedDosage: String? = null,
         administrationRoute: String? = null,
+        dosageFrequencyType: String? = null,
+        dosageIntervalValue: Int? = null,
+        dosageDaysMask: String? = null,
         onValidationError: (String) -> Unit = {},
         onSuccess: () -> Unit = {}
     ) {
@@ -330,10 +364,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             onValidationError(getApplication<Application>().getString(R.string.invalid_expiry_entry_error))
             return
         }
+        val normalizedExpiryDate = ExpiryService.yearMonthToStoredExpiryMillis(
+            ExpiryService.millisToExpiryYearMonth(expiryDate)
+        )
         val normalizedClassification = MedicationRefillClassification.fromKey(refillClassification).key
         val initialStatus = ExpiryService.evaluateExpirationStatusMillis(
             nowMillis = now,
-            expiryMillis = expiryDate,
+            expiryMillis = normalizedExpiryDate,
             warningDays = expiryWarningDays.value
         ).key
 
@@ -353,7 +390,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 refillClassification = normalizedClassification,
                 prescribedDosage = prescribedDosage?.trim()?.ifBlank { null },
                 administrationRoute = administrationRoute?.trim()?.ifBlank { null },
-                expirationStatus = initialStatus
+                expirationStatus = initialStatus,
+                dosageFrequencyType = dosageFrequencyType?.trim()?.ifBlank { null },
+                dosageIntervalValue = dosageIntervalValue,
+                dosageDaysMask = dosageDaysMask?.trim()?.ifBlank { null }
             )
             val medicineId = dao.insertMedicine(medicine).toInt()
             val inventoryItem = InventoryItem(
@@ -362,7 +402,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 quantity = quantity.coerceAtLeast(0.0),
                 unit = unit,
                 purchaseDate = purchaseDate,
-                expiryDate = expiryDate,
+                expiryDate = normalizedExpiryDate,
                 batchNumber = batchNumber?.trim()?.ifBlank { null },
                 storageLocation = storageLocation?.trim()?.ifBlank { null },
                 needsRefrigeration = needsRefrigeration,
@@ -423,7 +463,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             quantity = newQty,
                             unit = null,
                             purchaseDate = System.currentTimeMillis(),
-                            expiryDate = System.currentTimeMillis() + 365L * 24 * 60 * 60 * 1000,
+                            expiryDate = ExpiryService.yearMonthToStoredExpiryMillis(
+                                ExpiryService.currentYearMonth().plusYears(1)
+                            ),
                             batchNumber = null,
                             storageLocation = null,
                             needsRefrigeration = false,
@@ -461,17 +503,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val now = System.currentTimeMillis()
-            val updatedExpStatus = if (inventoryItem != null) {
-                ExpiryService.evaluateExpirationStatusMillis(now, inventoryItem.expiryDate, expiryWarningDays.value).key
+            val normalizedItem = inventoryItem?.let { item ->
+                val normExp = if (item.expiryDate > 0L) {
+                    ExpiryService.yearMonthToStoredExpiryMillis(ExpiryService.millisToExpiryYearMonth(item.expiryDate))
+                } else {
+                    item.expiryDate
+                }
+                item.copy(expiryDate = normExp)
+            }
+            val updatedExpStatus = if (normalizedItem != null) {
+                ExpiryService.evaluateExpirationStatusMillis(now, normalizedItem.expiryDate, expiryWarningDays.value).key
             } else {
                 medicine.expirationStatus
             }
             dao.updateMedicine(medicine.copy(expirationStatus = updatedExpStatus))
-            if (inventoryItem != null) {
-                if (inventoryItem.id > 0) {
-                    dao.updateInventoryItem(inventoryItem)
+            if (normalizedItem != null) {
+                if (normalizedItem.id > 0) {
+                    dao.updateInventoryItem(normalizedItem)
                 } else {
-                    dao.insertInventoryItem(inventoryItem.copy(medicineId = medicine.id))
+                    dao.insertInventoryItem(normalizedItem.copy(medicineId = medicine.id))
                 }
             }
             if (categoryIds.isNotEmpty()) {
@@ -497,13 +547,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val now = System.currentTimeMillis()
+            val normalizedExpiry = if (expiryDate > 0L) {
+                ExpiryService.yearMonthToStoredExpiryMillis(ExpiryService.millisToExpiryYearMonth(expiryDate))
+            } else {
+                expiryDate
+            }
             val existing = dao.getInventoryItemsForMedicine(medicineId).firstOrNull()?.firstOrNull()
             if (existing != null) {
                 dao.updateInventoryItem(
                     existing.copy(
                         quantity = quantity.coerceAtLeast(0.0),
                         unit = unit ?: existing.unit,
-                        expiryDate = expiryDate,
+                        expiryDate = normalizedExpiry,
                         storageLocation = storageLocation,
                         needsRefrigeration = needsRefrigeration
                     )
@@ -516,7 +571,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         quantity = quantity.coerceAtLeast(0.0),
                         unit = unit,
                         purchaseDate = now,
-                        expiryDate = expiryDate,
+                        expiryDate = normalizedExpiry,
                         batchNumber = null,
                         storageLocation = storageLocation,
                         needsRefrigeration = needsRefrigeration,
@@ -525,7 +580,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }
-            val computedStatus = ExpiryService.evaluateExpirationStatusMillis(now, expiryDate, expiryWarningDays.value).key
+            val computedStatus = ExpiryService.evaluateExpirationStatusMillis(now, normalizedExpiry, expiryWarningDays.value).key
             dao.updateMedicineExpirationStatus(medicineId, computedStatus)
             scheduleRepository.onMedicineInventoryUpdated(medicineId)
             refreshExpirationStatuses(now)

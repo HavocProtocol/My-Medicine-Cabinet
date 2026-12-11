@@ -412,8 +412,8 @@ class FieldExtractor(
             outCandidates.add(
                 FieldCandidate(
                     field = BoxScanField.EXPIRY_DATE,
-                    value = bare.isoDate,
-                    normalizedValue = bare.isoDate,
+                    value = bare.monthYearText,
+                    normalizedValue = bare.monthYearText,
                     rawText = lineText,
                     confidence = conf,
                     isEstimatedConfidence = ocrConfidence == null,
@@ -438,11 +438,12 @@ class FieldExtractor(
     ): Boolean {
         val parsed = dateParser.parseDate(textSegment, isExpiry = isExpiry) ?: return false
         val conf = computeConfidence(baseConfidence, ocrConfidence, capBelowHigh = ocrConfidence == null)
+        val formattedVal = if (field == BoxScanField.EXPIRY_DATE) parsed.monthYearText else parsed.isoDate
         outCandidates.add(
             FieldCandidate(
                 field = field,
-                value = parsed.isoDate,
-                normalizedValue = parsed.isoDate,
+                value = formattedVal,
+                normalizedValue = formattedVal,
                 rawText = rawContext,
                 confidence = conf,
                 isEstimatedConfidence = ocrConfidence == null,

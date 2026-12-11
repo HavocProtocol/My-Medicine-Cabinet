@@ -433,6 +433,78 @@ If you have local modifications, review your changes before pulling updates to a
 
 ---
 
+## 🐞 Bug Reporting & Technical Issue Reporting System
+
+Home Medicine Cabinet includes a built-in **Bug Reporting & Technical Issue Reporting System** (`Report a Bug` / `الإبلاغ عن مشكلة`), accessible from **Settings**, **Help & Support**, and the **Menu** drawer.
+
+Users can report:
+- Bugs and unexpected application behavior
+- Features, buttons, or screens that are not working
+- Application crashes
+- Notification or reminder problems
+- UI / display glitches
+- Incorrect information
+- Performance / slow application issues
+
+Each report generates a unique **Report ID** (e.g., `BUG-20260410-9F2C`) and bundles user-consented, privacy-sanitized technical diagnostics (app version, build number, package ID, device model, Android OS version, screen resolution, available storage, current route, selected theme, session uptime, and sanitized recent error logs) along with up to 3 compressed screenshot attachments.
+
+> **Strict Separation from Customer Support:** The Bug Reporting System uses its own dedicated Telegram Bot (`BUG_REPORT_BOT_TOKEN`) and destination Telegram Group (`BUG_REPORT_CHAT_ID`), completely isolated from the Customer Support Live Chat system (`TELEGRAM_BOT_TOKEN` / `TELEGRAM_SUPPORT_CHAT_ID`).
+
+### 1. Creating the Dedicated Bug Report Telegram Bot
+
+1. Open Telegram and start a chat with **[@BotFather](https://t.me/BotFather)**.
+2. Send `/newbot` and follow the prompts to name your technical bug reporting bot (e.g., `Home Medicine Cabinet Bug Tracker` / `@hmc_bug_reports_bot`).
+3. Copy the HTTP API token returned by BotFather — this is your `BUG_REPORT_BOT_TOKEN`.
+4. **Important:** Do **not** reuse the token from your Customer Support bot.
+
+### 2. Setting Up the Dedicated Telegram Group
+
+1. Create a new private Telegram group or supergroup dedicated exclusively to engineering bug reports (e.g., `HMC Engineering Bug Reports`).
+2. Add your newly created Bug Report Bot to the group and grant it permission to post messages and media.
+3. Send a test message in the group, then retrieve the numeric group `chat.id` (typically a negative number starting with `-100...`) by calling `https://api.telegram.org/bot<BUG_REPORT_BOT_TOKEN>/getUpdates` or using a chat ID helper bot.
+4. Save this group ID as `BUG_REPORT_CHAT_ID`.
+
+### 3. Required Environment Variables & Secrets
+
+The Bug Reporting System reuses the existing Telegram infrastructure (`TelegramBotTransport` / `OkHttpTelegramBotTransport`) and Secrets Gradle Plugin setup (`.env.example` → `BuildConfig`) without requiring any separate Cloudflare Worker, external relay, or additional hosting service.
+
+Configure the following secrets in the **Secrets panel in AI Studio**:
+
+| Variable | System | Description |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | Customer Support (Existing) | Telegram Bot token for Live Chat Customer Support |
+| `TELEGRAM_SUPPORT_CHAT_ID` | Customer Support (Existing) | Telegram Forum supergroup chat ID for Customer Support tickets |
+| `TELEGRAM_WEBHOOK_SECRET` | Shared Webhook Auth (Existing) | Secret token verified via `X-Telegram-Bot-Api-Secret-Token` |
+| `TELEGRAM_AUTHORIZED_USER_IDS` | Customer Support (Existing) | Comma-separated Telegram user IDs of authorized support agents |
+| `BUG_REPORT_BOT_TOKEN` | **Bug Reporting (New)** | Dedicated Telegram Bot token for technical bug reports |
+| `BUG_REPORT_CHAT_ID` | **Bug Reporting (New)** | Dedicated Telegram group/supergroup chat ID for technical bug reports |
+
+### 4. Webhook Architecture & Bot Separation
+
+- **Outbound Bug Reports Require No Webhook Registration:** Submitting bug reports and screenshots (`sendMessage` / `sendPhoto`) works via outbound HTTPS requests using `BUG_REPORT_BOT_TOKEN` and `BUG_REPORT_CHAT_ID`. No new Telegram webhook registration (`setWebhook`) is required for bug report delivery.
+- **Per-Bot Webhook Isolation:** Telegram associates a webhook registration with an individual bot token. The Customer Support bot (`TELEGRAM_BOT_TOKEN`) continues using its existing webhook/polling pipeline (`SupportChatService.handleWebhookRequest` / `pollIncomingUpdates`), while `BugReportService.handleBugReportWebhookRequest` independently validates `X-Telegram-Bot-Api-Secret-Token` and `BUG_REPORT_CHAT_ID`, ensuring customer support messages never reach the bug-reporting group and vice versa.
+
+### 5. Security & Privacy Considerations
+
+- **Bot & Group Isolation:** `BugReportConfig.validateIsolationFromCustomerSupport()` rejects configurations that attempt to reuse `TELEGRAM_BOT_TOKEN` or `TELEGRAM_SUPPORT_CHAT_ID`.
+- **Automatic Log Sanitization:** `DiagnosticSanitizer` automatically scrubs Bearer tokens, API keys, passwords, authorization headers, email addresses, and personal medication records/dosages from logs and stack traces before storing or transmitting them.
+- **Explicit User Consent:** Diagnostic metadata and recent sanitized logs are inspectable by the user before submission and require explicit user consent.
+- **Zero-Permission Screenshot Selection:** Uses the Android Photo Picker (`ActivityResultContracts.PickVisualMedia`) with file-type validation (`JPG`, `PNG`, `WEBP`) and automatic image downscaling/compression (max 1280px, ≤ 2 MB per image, ≤ 6 MB total request limit).
+- **Idempotency, Rate Limiting & Message Splitting:** Prevents duplicate submissions via idempotency keys and 60-second content fingerprints, enforces rate limiting (`5` reports/minute), and splits oversized diagnostic logs into sequentially numbered follow-up messages under the same Report ID.
+
+### 6. Testing Both Telegram Integrations
+
+- **In-App Manual Verification:**
+  1. Open **Settings → Help & Support → Report a Bug** (or **Menu → Report a Bug**).
+  2. Select an issue category, enter a short description, optionally attach up to 3 screenshots, expand **Included Technical Diagnostics** to review collected metadata, and tap **Submit Report**.
+  3. Verify the confirmation card displays a unique `BUG-YYYYMMDD-XXXX` Report ID and that the formatted HTML report (plus any screenshots) arrives in your dedicated Telegram bug report group (`BUG_REPORT_CHAT_ID`).
+- **Automated Unit & Robolectric Tests:**
+  ```bash
+  gradle :app:testDebugUnitTest --tests com.example.BugReportSystemTest --tests com.example.PremiumAndSupportIntegrationTest
+  ```
+
+---
+
 ## 🤝 Contributing
 
 Contributions, bug reports, and suggestions are welcome!

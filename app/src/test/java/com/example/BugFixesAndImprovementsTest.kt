@@ -70,94 +70,86 @@ class BugFixesAndImprovementsTest {
     }
 
     /**
-     * Criteria 1, 2, 3, 4, 5:
-     * - Medicine expiring today -> Expired
-     * - Medicine expiring earlier than today -> Expired
-     * - Medicine expiring tomorrow (1 day) -> Expiring Soon (under 7-day default warning window)
-     * - Medicine expiring in 7 days -> Expiring Soon (under 7-day default warning window)
-     * - Medicine expiring in 8 days -> Active (under 7-day default warning window)
+     * Month/Year expiry boundaries (expired starting on the 1st of the expiry month):
+     * - Current month (10/2026 on 2026-10-28) -> Expired
+     * - Past month (09/2026) -> Expired
+     * - Next month (11/2026, 4 days until Nov 1) -> Expiring Soon (under 7-day warning window)
+     * - Two months out (12/2026, 34 days until Dec 1) -> Active (under 7-day warning window)
      */
     @Test
     fun test01_expirationStatusBoundariesAndTimezoneSafety() {
         val today = LocalDate.of(2026, 10, 28)
 
-        // 1. Expiring today -> EXPIRED
+        // 1. Current month (any day in 10/2026) -> EXPIRED starting on 1st of expiry month
         assertEquals(
             MedicineExpirationStatus.EXPIRED,
-            ExpiryService.evaluateExpirationStatus(today, today, warningDays = 7)
+            ExpiryService.evaluateExpirationStatus(today, LocalDate.of(2026, 10, 1), warningDays = 7)
+        )
+        assertEquals(
+            MedicineExpirationStatus.EXPIRED,
+            ExpiryService.evaluateExpirationStatus(today, LocalDate.of(2026, 10, 29), warningDays = 7)
         )
 
-        // 2. Expiring earlier than today (yesterday & 30 days ago) -> EXPIRED
+        // 2. Past months -> EXPIRED
         assertEquals(
             MedicineExpirationStatus.EXPIRED,
-            ExpiryService.evaluateExpirationStatus(today, today.minusDays(1), warningDays = 7)
-        )
-        assertEquals(
-            MedicineExpirationStatus.EXPIRED,
-            ExpiryService.evaluateExpirationStatus(today, today.minusDays(30), warningDays = 7)
+            ExpiryService.evaluateExpirationStatus(today, LocalDate.of(2026, 9, 1), warningDays = 7)
         )
 
-        // 3. Expiring tomorrow (+1 day) -> EXPIRING_SOON
+        // 3. Next month (11/2026 -> 4 days until 2026-11-01) -> EXPIRING_SOON under 7-day window
         assertEquals(
             MedicineExpirationStatus.EXPIRING_SOON,
-            ExpiryService.evaluateExpirationStatus(today, today.plusDays(1), warningDays = 7)
+            ExpiryService.evaluateExpirationStatus(today, LocalDate.of(2026, 11, 1), warningDays = 7)
         )
 
-        // 4. Expiring in 7 days -> EXPIRING_SOON
-        assertEquals(
-            MedicineExpirationStatus.EXPIRING_SOON,
-            ExpiryService.evaluateExpirationStatus(today, today.plusDays(7), warningDays = 7)
-        )
-
-        // 5. Expiring in 8 days -> ACTIVE
+        // 4. Two months out (12/2026 -> 34 days until 2026-12-01) -> ACTIVE under 7-day window
         assertEquals(
             MedicineExpirationStatus.ACTIVE,
-            ExpiryService.evaluateExpirationStatus(today, today.plusDays(8), warningDays = 7)
+            ExpiryService.evaluateExpirationStatus(today, LocalDate.of(2026, 12, 1), warningDays = 7)
         )
 
-        // Configurable warning window (e.g. 14 days): 10 days -> EXPIRING_SOON, 15 days -> ACTIVE
+        // 5. Configurable warning window (e.g. 40 days): 12/2026 (34 days) -> EXPIRING_SOON, 01/2027 (65 days) -> ACTIVE
         assertEquals(
             MedicineExpirationStatus.EXPIRING_SOON,
-            ExpiryService.evaluateExpirationStatus(today, today.plusDays(10), warningDays = 14)
+            ExpiryService.evaluateExpirationStatus(today, LocalDate.of(2026, 12, 1), warningDays = 40)
         )
         assertEquals(
             MedicineExpirationStatus.ACTIVE,
-            ExpiryService.evaluateExpirationStatus(today, today.plusDays(15), warningDays = 14)
+            ExpiryService.evaluateExpirationStatus(today, LocalDate.of(2027, 1, 1), warningDays = 40)
         )
 
-        // Verify UTC-midnight DatePicker timestamp conversion does not shift calendar day in negative/positive timezones
-        val datePickerUtcMidnight = ExpiryService.localDateToDatePickerMillis(today.plusDays(1))
-        val roundTripDate = ExpiryService.datePickerMillisToLocalDate(datePickerUtcMidnight)
-        assertEquals(today.plusDays(1), roundTripDate)
+        // 6. Verify UTC-midnight timestamp round-trip and MM/YYYY formatting
+        val storedNextMonth = ExpiryService.localDateToStoredExpiryMillis(LocalDate.of(2026, 11, 15))
+        assertEquals("11/2026", ExpiryService.formatExpiryMonthYear(storedNextMonth))
+        assertEquals(LocalDate.of(2026, 11, 1), ExpiryService.datePickerMillisToLocalDate(storedNextMonth))
     }
 
     /**
-     * Criteria 6 & 7:
-     * - Add Medicine rejects expiry dates equal to today or earlier.
-     * - Add Medicine accepts future dates (including tomorrow, which is within 7 days and classified as Expiring Soon).
+     * Add Medicine rejects current-month or earlier expiry dates and accepts future months.
      */
     @Test
     fun test02_addMedicineExpiryDateValidation() {
         val today = LocalDate.of(2026, 10, 28)
-        val todayMillis = ExpiryService.localDateToStoredExpiryMillis(today)
-        val yesterdayMillis = ExpiryService.localDateToStoredExpiryMillis(today.minusDays(1))
-        val tomorrowMillis = ExpiryService.localDateToStoredExpiryMillis(today.plusDays(1))
-        val nextMonthMillis = ExpiryService.localDateToStoredExpiryMillis(today.plusDays(30))
+        val todayMillis = ExpiryService.localDateToDatePickerMillis(today)
+        val prevMonthMillis = ExpiryService.localDateToStoredExpiryMillis(LocalDate.of(2026, 9, 1))
+        val sameMonthMillis = ExpiryService.localDateToStoredExpiryMillis(LocalDate.of(2026, 10, 29))
+        val nextMonthMillis = ExpiryService.localDateToStoredExpiryMillis(LocalDate.of(2026, 11, 1))
+        val futureMonthMillis = ExpiryService.localDateToStoredExpiryMillis(LocalDate.of(2027, 2, 1))
 
-        // Null, 0, yesterday, and today must all be rejected
+        // Null, 0, previous month, and current month must all be rejected
         assertFalse(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, null))
         assertFalse(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, 0L))
-        assertFalse(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, yesterdayMillis))
-        assertFalse(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, todayMillis))
+        assertFalse(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, prevMonthMillis))
+        assertFalse(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, sameMonthMillis))
 
-        // Tomorrow and next month must be accepted
-        assertTrue(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, tomorrowMillis))
+        // Next month and future months must be accepted
         assertTrue(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, nextMonthMillis))
+        assertTrue(ExpiryService.isValidNewMedicineExpiryMillis(todayMillis, futureMonthMillis))
 
-        // Tomorrow is allowed on entry and classified as Expiring Soon (not Expired)
+        // Next month (4 days until 2026-11-01) is allowed on entry and classified as Expiring Soon
         assertEquals(
             MedicineExpirationStatus.EXPIRING_SOON,
-            ExpiryService.evaluateExpirationStatusMillis(todayMillis, tomorrowMillis, warningDays = 7)
+            ExpiryService.evaluateExpirationStatusMillis(todayMillis, nextMonthMillis, warningDays = 7)
         )
     }
 
@@ -167,10 +159,12 @@ class BugFixesAndImprovementsTest {
      */
     @Test
     fun test03_databaseExpirationStatusSynchronization() = runBlocking {
-        val today = ExpiryService.currentLocalDate()
-        val expiredMillis = ExpiryService.localDateToStoredExpiryMillis(today.minusDays(2))
-        val soonMillis = ExpiryService.localDateToStoredExpiryMillis(today.plusDays(4))
-        val activeMillis = ExpiryService.localDateToStoredExpiryMillis(today.plusDays(30))
+        // Pin reference date near month-end so next month (11/2026) is 4 days away (EXPIRING_SOON)
+        val referenceDay = LocalDate.of(2026, 10, 28)
+        val nowMillis = ExpiryService.localDateToDatePickerMillis(referenceDay)
+        val expiredMillis = ExpiryService.localDateToStoredExpiryMillis(LocalDate.of(2026, 10, 1))
+        val soonMillis = ExpiryService.localDateToStoredExpiryMillis(LocalDate.of(2026, 11, 1))
+        val activeMillis = ExpiryService.localDateToStoredExpiryMillis(LocalDate.of(2027, 2, 1))
 
         val medId = dao.insertMedicine(
             Medicine(
@@ -206,13 +200,12 @@ class BugFixesAndImprovementsTest {
         ).toInt()
 
         // Recalculate and sync status -> EXPIRING_SOON
-        val nowMillis = ExpiryService.localDateToStoredExpiryMillis(today)
         val computedSoon = ExpiryService.evaluateExpirationStatusMillis(nowMillis, soonMillis, warningDays = 7)
         assertEquals(MedicineExpirationStatus.EXPIRING_SOON, computedSoon)
         dao.updateMedicineExpirationStatus(medId, computedSoon.key)
         assertEquals(MedicineExpirationStatus.EXPIRING_SOON.key, dao.getMedicineById(medId)!!.expirationStatus)
 
-        // Update inventory expiry to expiredMillis -> recalculates to EXPIRED
+        // Update inventory expiry to expiredMillis (10/2026) -> recalculates to EXPIRED
         val inv = dao.getInventoryItemById(invId)!!
         dao.updateInventoryItem(inv.copy(expiryDate = expiredMillis))
         val computedExpired = ExpiryService.evaluateExpirationStatusMillis(nowMillis, expiredMillis, warningDays = 7)
@@ -220,7 +213,7 @@ class BugFixesAndImprovementsTest {
         dao.updateMedicineExpirationStatus(medId, computedExpired.key)
         assertEquals(MedicineExpirationStatus.EXPIRED.key, dao.getMedicineById(medId)!!.expirationStatus)
 
-        // Update inventory expiry to activeMillis -> recalculates to ACTIVE
+        // Update inventory expiry to activeMillis (02/2027) -> recalculates to ACTIVE
         dao.updateInventoryItem(inv.copy(expiryDate = activeMillis))
         val computedActive = ExpiryService.evaluateExpirationStatusMillis(nowMillis, activeMillis, warningDays = 7)
         assertEquals(MedicineExpirationStatus.ACTIVE, computedActive)
@@ -386,7 +379,7 @@ class BugFixesAndImprovementsTest {
         val today = LocalDate.of(2026, 10, 28)
         val todayMillis = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
         val yesterdayMillis = today.minusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        val validFutureMillis = today.plusDays(20).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val validFutureMillis = ExpiryService.localDateToStoredExpiryMillis(today.plusMonths(2))
 
         // Medicine expiring today -> EXPIRED
         val evalToday = MedicationScheduleEngine.evaluateExpirySafety(

@@ -66,7 +66,7 @@ class MultiSideMergerTest {
         assertEquals(MedForm.TABLET, result.draft.form)
         assertEquals("Abbott Laboratories", result.draft.manufacturer)
         assertEquals("BR409", result.draft.batchNumber)
-        assertEquals("2028-01-31", result.draft.expiryDate)
+        assertEquals("01/2028", result.draft.expiryDate)
         assertEquals("2025-01-01", result.draft.manufacturingDate)
         assertFalse(result.hasDateOrderConflict)
 

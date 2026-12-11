@@ -1,6 +1,9 @@
 package com.example
 
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,13 +18,87 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.navigation.compose.rememberNavController
+import com.example.services.DiagnosticLogManager
 import com.example.services.LocalLlmConfig
 import com.example.ui.AppNavigation
 import com.example.ui.theme.MyApplicationTheme
+import com.google.firebase.FirebaseApp
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+
+private const val TAG = "AppCheckInit"
+private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
+private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
+private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
+private const val HARNESS_INJECTED_TOKEN_KEY = "com.google.firebase.appcheck.debug.HARNESS_INJECTED_TOKEN"
+private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+
+fun configureAppCheck(context: Context, intent: Intent?) {
+    try {
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
+
+        if (!debugToken.isNullOrEmpty()) {
+            prefs.edit()
+                .putString(DEBUG_SECRET_KEY, debugToken)
+                .putString(HARNESS_INJECTED_TOKEN_KEY, debugToken)
+                .commit()
+            Log.d(TAG, "App Check debug secret configured successfully.")
+        } else {
+            Log.w(TAG, "No debug token found in Intent extra.")
+        }
+
+        val effectiveHarnessToken = if (!debugToken.isNullOrEmpty()) {
+            debugToken
+        } else {
+            prefs.getString(HARNESS_INJECTED_TOKEN_KEY, null)
+        }
+
+        if (BuildConfig.DEBUG && !effectiveHarnessToken.isNullOrEmpty()) {
+            prefs.edit()
+                .putString(DEBUG_SECRET_KEY, effectiveHarnessToken)
+                .commit()
+            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                DebugAppCheckProviderFactory.getInstance()
+            )
+            Log.d(TAG, "DebugAppCheckProviderFactory installed with harness debug token.")
+        } else {
+            val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
+            val siteKey = if (resId != 0) context.getString(resId) else ""
+            if (siteKey.isNotBlank()) {
+                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    RecaptchaAppCheckProviderFactory.getInstance(siteKey)
+                )
+                Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+            } else if (BuildConfig.DEBUG) {
+                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    DebugAppCheckProviderFactory.getInstance()
+                )
+                Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            } else {
+                Log.e(TAG, "recaptcha_site_key string resource not found or blank in package.")
+            }
+        }
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to initialize Firebase App Check", e)
+    }
+}
 
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
+        DiagnosticLogManager.markSessionStart()
+        DiagnosticLogManager.installCrashHandler(this)
         enableEdgeToEdge()
 
         val prefs = getSharedPreferences("app_prefs", android.content.Context.MODE_PRIVATE)

@@ -18,7 +18,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
@@ -36,11 +35,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.BuildConfig
+import android.util.Log
 import com.example.R
 import com.example.services.LocalLlmConfig
-import com.example.services.LocalLlmDiagnosticException
-import com.example.services.LocalLlmService
 import com.example.services.OnlineMedicineSearchGate
 import com.example.services.PremiumAccessRequiredException
 import com.example.services.PremiumEntitlementManager
@@ -48,17 +45,15 @@ import com.example.services.PremiumFeature
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.coroutines.withTimeout
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 enum class VoiceSearchUiState {
     IDLE,
@@ -84,16 +79,12 @@ fun AISearchScreen(
     var query by remember { mutableStateOf("") }
     var responseText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
-    var useLocalLlm by remember { mutableStateOf(false) }
     var showPaywallDialog by remember { mutableStateOf(false) }
     var voiceUiState by remember { mutableStateOf(VoiceSearchUiState.IDLE) }
     var voiceStatusMessage by remember { mutableStateOf<String?>(null) }
     var speechRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
 
     val coroutineScope = rememberCoroutineScope()
-    val localLlmService = remember { LocalLlmService() }
-    val hostUrl = remember(isPremium) { LocalLlmConfig.getHostUrl(context) }
-    val modelName = remember(isPremium) { LocalLlmConfig.getModelName(context) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -109,10 +100,10 @@ fun AISearchScreen(
             return
         }
 
-        val requiredFeature = when {
-            triggeredByVoice -> PremiumFeature.AI_VOICE_SEARCH
-            useLocalLlm -> PremiumFeature.LOCAL_LLM
-            else -> PremiumFeature.ONLINE_MEDICINE_SEARCH
+        val requiredFeature = if (triggeredByVoice) {
+            PremiumFeature.AI_VOICE_SEARCH
+        } else {
+            PremiumFeature.ONLINE_MEDICINE_SEARCH
         }
 
         if (!PremiumEntitlementManager.isEntitled(context, requiredFeature)) {
@@ -122,53 +113,28 @@ fun AISearchScreen(
 
         isLoading = true
         voiceUiState = VoiceSearchUiState.PROCESSING
-        voiceStatusMessage = if (useLocalLlm) {
-            context.getString(R.string.ai_voice_processing_status)
-        } else {
-            context.getString(R.string.searching_online)
-        }
+        voiceStatusMessage = context.getString(R.string.searching_online)
         responseText = ""
 
         coroutineScope.launch {
-            if (useLocalLlm) {
-                val res = localLlmService.generateResponseForUser(
-                    context = context,
-                    hostUrl = hostUrl,
-                    modelName = modelName,
-                    prompt = trimmed
-                )
-                res.onSuccess { reply ->
-                    responseText = reply
+            try {
+                val result = performGeminiSearch(trimmed, context)
+                responseText = result
+                if (result.startsWith("Error") || result.startsWith(context.getString(R.string.connection_failed))) {
+                    voiceUiState = VoiceSearchUiState.ERROR
+                    voiceStatusMessage = result
+                } else {
                     voiceUiState = VoiceSearchUiState.RESULT
                     voiceStatusMessage = context.getString(R.string.ai_voice_result_prefix, trimmed)
-                }.onFailure { err ->
-                    voiceUiState = VoiceSearchUiState.ERROR
-                    responseText = when (err) {
-                        is LocalLlmDiagnosticException -> err.userFriendlyTitle + ": " + (err.message ?: "")
-                        else -> "${context.getString(R.string.connection_failed)}: ${err.message}"
-                    }
-                    voiceStatusMessage = responseText
                 }
-            } else {
-                try {
-                    val result = performGeminiSearch(trimmed, context)
-                    responseText = result
-                    if (result.startsWith("Error") || result.startsWith(context.getString(R.string.connection_failed))) {
-                        voiceUiState = VoiceSearchUiState.ERROR
-                        voiceStatusMessage = result
-                    } else {
-                        voiceUiState = VoiceSearchUiState.RESULT
-                        voiceStatusMessage = context.getString(R.string.ai_voice_result_prefix, trimmed)
-                    }
-                } catch (e: PremiumAccessRequiredException) {
-                    showPaywallDialog = true
-                    voiceUiState = VoiceSearchUiState.IDLE
-                    voiceStatusMessage = null
-                } catch (e: Exception) {
-                    voiceUiState = VoiceSearchUiState.ERROR
-                    responseText = "${context.getString(R.string.connection_failed)}: ${e.message}"
-                    voiceStatusMessage = responseText
-                }
+            } catch (e: PremiumAccessRequiredException) {
+                showPaywallDialog = true
+                voiceUiState = VoiceSearchUiState.IDLE
+                voiceStatusMessage = null
+            } catch (e: Exception) {
+                voiceUiState = VoiceSearchUiState.ERROR
+                responseText = "${context.getString(R.string.connection_failed)}: ${e.message}"
+                voiceStatusMessage = responseText
             }
             isLoading = false
         }
@@ -251,9 +217,16 @@ fun AISearchScreen(
             })
         }
 
+        val activeLangCode = getActiveAppLanguageCode(context)
+        val speechLocaleTag = when (activeLangCode) {
+            "ar" -> "ar-SA"
+            "fr" -> "fr-FR"
+            "de" -> "de-DE"
+            else -> "en-US"
+        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLocaleTag)
         }
         speechRecognizer?.startListening(intent)
     }
@@ -282,7 +255,7 @@ fun AISearchScreen(
                         fontSize = 14.sp
                     )
                     Text(
-                        text = "• ${stringResource(R.string.ai_dialog_point_1)}\n• ${stringResource(R.string.ai_dialog_point_2)}\n• ${stringResource(R.string.ai_dialog_point_3)}",
+                        text = "• ${stringResource(R.string.ai_dialog_point_1)}\n• ${stringResource(R.string.ai_dialog_point_3)}\n• ${stringResource(R.string.ai_dialog_point_4)}",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -382,88 +355,8 @@ fun AISearchScreen(
             )
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Toggle Online Cloud AI (Premium) vs Local LLM (Premium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = !useLocalLlm,
-                    onClick = {
-                        useLocalLlm = false
-                        if (!isPremium) {
-                            showPaywallDialog = true
-                        }
-                    },
-                    label = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(stringResource(R.string.use_cloud_ai))
-                            if (!isPremium) {
-                                Icon(
-                                    Icons.Default.Lock,
-                                    contentDescription = stringResource(R.string.ai_dialog_sub),
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                        }
-                    },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.AutoAwesome,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier.testTag("cloud_ai_filter_chip")
-                )
-                FilterChip(
-                    selected = useLocalLlm,
-                    onClick = {
-                        useLocalLlm = true
-                        if (!isPremium) {
-                            showPaywallDialog = true
-                        }
-                    },
-                    label = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(stringResource(R.string.use_local_llm))
-                            if (!isPremium) {
-                                Icon(
-                                    Icons.Default.Lock,
-                                    contentDescription = stringResource(R.string.ai_dialog_sub),
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                        }
-                    },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.Dns,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier.testTag("local_llm_filter_chip")
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
             if (!isPremium) {
-                // Free User Paywall / Upgrade Screen Card (covers Online Search, AI Voice Search, and Local LLM)
+                // Free User Paywall / Upgrade Screen Card (covers Online Search and AI Voice Search)
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -498,7 +391,7 @@ fun AISearchScreen(
                             }
                             Column {
                                 Text(
-                                    text = if (useLocalLlm) stringResource(R.string.ai_local_llm_card_title) else stringResource(R.string.ai_dialog_title),
+                                    text = stringResource(R.string.ai_dialog_title),
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 16.sp,
                                     color = Color(0xFF92400E)
@@ -513,7 +406,7 @@ fun AISearchScreen(
                         }
 
                         Text(
-                            text = if (useLocalLlm) stringResource(R.string.ai_local_llm_card_desc) else stringResource(R.string.ai_paywall_card_desc),
+                            text = stringResource(R.string.ai_paywall_card_desc),
                             fontSize = 13.sp,
                             color = Color(0xFF78350F)
                         )
@@ -521,8 +414,8 @@ fun AISearchScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
                                 stringResource(R.string.ai_dialog_point_1),
-                                stringResource(R.string.ai_dialog_point_2),
-                                stringResource(R.string.ai_dialog_point_3)
+                                stringResource(R.string.ai_dialog_point_3),
+                                stringResource(R.string.ai_dialog_point_4)
                             ).forEach { benefit ->
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -736,89 +629,50 @@ fun AISearchScreen(
     }
 }
 
-private val geminiOkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(30, TimeUnit.SECONDS)
-    .readTimeout(30, TimeUnit.SECONDS)
-    .build()
+private const val AI_SEARCH_TAG = "AISearchScreen"
+
+private val geminiSearchModel by lazy {
+    Firebase.ai.generativeModel("gemini-3.8-flash")
+}
 
 suspend fun performGeminiSearch(query: String, context: Context): String = withContext(Dispatchers.IO) {
     // Enforce backend/service-layer premium check so UI state alone cannot bypass it
     OnlineMedicineSearchGate.requirePremiumAccess(LocalLlmConfig.isPremiumSubscribed(context))
 
+    val langName = getActiveAppLanguageDisplayName(context)
+    val localizedPrompt = """
+        Answer the following medication or health guidance query accurately, concisely, and strictly in $langName only (do not mix languages):
+        "$query"
+    """.trimIndent()
+
     try {
-        val apiKey = BuildConfig.GEMINI_API_KEY
-        if (apiKey.isEmpty()) return@withContext "API Key is missing."
-
-        val jsonObj = JSONObject().apply {
-            put("contents", JSONArray().apply {
-                put(JSONObject().apply {
-                    put("parts", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("text", query)
-                        })
-                    })
-                })
-            })
-            put("tools", JSONArray().apply {
-                put(JSONObject().apply {
-                    put("googleSearch", JSONObject())
-                })
-            })
+        val response = withTimeout(60_000L) {
+            geminiSearchModel.generateContent(localizedPrompt)
         }
-
-        val requestBody = jsonObj.toString().toRequestBody("application/json".toMediaType())
-        val request = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
-            .post(requestBody)
-            .build()
-
-        val response = geminiOkHttpClient.newCall(request).execute()
-        val responseBody = response.body?.string()
-
-        if (response.isSuccessful && responseBody != null) {
-            val responseJson = JSONObject(responseBody)
-            val candidates = responseJson.optJSONArray("candidates")
-            val content = candidates?.optJSONObject(0)?.optJSONObject("content")
-            val parts = content?.optJSONArray("parts")
-            val text = parts?.optJSONObject(0)?.optString("text")
-
-            val groundingMetadata = candidates?.optJSONObject(0)?.optJSONObject("groundingMetadata")
-            val searchChunks = groundingMetadata?.optJSONArray("groundingChunks")
-            var sourcesText = ""
-            if (searchChunks != null && searchChunks.length() > 0) {
-                sourcesText = "\n\n${context.getString(R.string.sources)}\n"
-                for (i in 0 until searchChunks.length()) {
-                    val chunk = searchChunks.optJSONObject(i)
-                    val web = chunk?.optJSONObject("web")
-                    if (web != null) {
-                        val title = web.optString("title")
-                        val uri = web.optString("uri")
-                        sourcesText += "- $title\n  $uri\n"
-                    }
-                }
-            }
-
-            if (text != null) {
-                text + sourcesText
-            } else {
-                "No response."
-            }
-        } else {
-            if (response.code == 429) {
-                "Quota Exceeded (429). Please verify your API Key or try again later."
-            } else {
-                try {
-                    val errorJson = JSONObject(responseBody ?: "{}").optJSONObject("error")
-                    val errorMessage = errorJson?.optString("message") ?: "Unknown error"
-                    "Error (${response.code}): $errorMessage"
-                } catch (e: Exception) {
-                    "Error (${response.code}): $responseBody"
-                }
-            }
+        val text = response.text?.trim()
+        if (!text.isNullOrBlank()) {
+            return@withContext text
         }
     } catch (e: PremiumAccessRequiredException) {
         throw e
+    } catch (e: CancellationException) {
+        if (e !is TimeoutCancellationException) throw e
+        Log.e(AI_SEARCH_TAG, "Firebase AI search timed out, falling back to online medical search", e)
     } catch (e: Exception) {
-        "${context.getString(R.string.connection_failed)}: ${e.message}"
+        Log.e(AI_SEARCH_TAG, "Firebase AI search failed, falling back to online medical search", e)
+    }
+
+    // Resilient fallback (e.g. when running via USB debugging where App Check debug token isn't registered)
+    return@withContext try {
+        val (fallbackSummary, _) = queryMedicineOnline(
+            medicineName = query,
+            scientificName = query,
+            userLanguage = langName,
+            context = context,
+            promptOverride = localizedPrompt
+        )
+        fallbackSummary
+    } catch (_: Exception) {
+        buildDefaultMedicineSummary(query, query, context)
     }
 }

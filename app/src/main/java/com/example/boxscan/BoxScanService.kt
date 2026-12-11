@@ -17,12 +17,12 @@ import java.io.File
 import java.time.LocalDate
 
 /**
- * Orchestrates the complete on-device multi-side medicine box scan pipeline:
- * 1. Preprocesses each captured side (EXIF orientation, ~1600px resize, standard + high-contrast stamp variant)
- * 2. Runs on-device OCR (with 90°/180°/270° rotation retry when a side yields sparse text and coordinates mapped back)
- * 3. Extracts multilingual (Arabic + English) field candidates via [FieldExtractor]
- * 4. Merges candidates across sides via [MultiSideMerger]
- * 5. Cleans up temporary intermediate preprocessing files
+ * Orchestrates the multi-side medicine box scan pipeline:
+ * 1. Runs primary OCR pass on each captured package side (hybrid on-device ML Kit + Vision AI).
+ * 2. When primary extraction relies on local OCR without structured cloud output (or text is sparse
+ *    on stamps/flaps), automatically runs high-contrast stamp enhancement and 90°/180°/270°
+ *    rotation retries so rotated or embossed LOT / MFG / EXP stamps are still captured.
+ * 3. Merges candidates across sides via [MultiSideMerger] without fabricating missing data.
  */
 class BoxScanService(
     private val context: Context? = null,
@@ -47,6 +47,7 @@ class BoxScanService(
         val sideOutputs = mutableListOf<OcrSideOutput>()
         val allCandidates = mutableListOf<FieldCandidate>()
         val tempFilesToCleanup = mutableListOf<File>()
+        val extractionErrors = mutableListOf<String>()
 
         val cacheDir = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: ".")
 
@@ -55,75 +56,109 @@ class BoxScanService(
                 onProgress(idx + 1, total)
                 val sideIndex = idx
 
-                val prep = ImagePreprocessor.preprocessImage(side.imagePath, cacheDir)
-                val primaryPath = prep?.standardFile?.absolutePath ?: side.imagePath
-                if (prep != null) {
-                    tempFilesToCleanup.add(prep.standardFile)
-                    tempFilesToCleanup.add(prep.highContrastFile)
-                }
-
-                // 1. Primary OCR pass on standard enhanced image
+                // 1. Primary pass on original upright image
                 var sideOutput = ocrEngine.recognizeSide(
-                    imagePath = primaryPath,
+                    imagePath = side.imagePath,
                     sideType = side.sideType,
                     sideIndex = sideIndex
                 )
 
-                // 2. If side is a flap/side or primary text is sparse, also run on high-contrast stamp image
-                if (prep != null && (side.sideType == PackageSideType.FLAP ||
+                val hasSidecar = ImagePreprocessor.getSidecarFile(File(side.imagePath)).exists()
+                val needsLocalFallbacks = !ocrEngine.prefersSingleColorPass(side.imagePath) &&
+                    !hasSidecar &&
+                    sideOutput.structuredCandidates.isEmpty() &&
+                    (side.sideType == PackageSideType.FLAP ||
                         side.sideType == PackageSideType.SIDE_1 ||
                         side.sideType == PackageSideType.SIDE_2 ||
-                        sideOutput.fullText.length < 15)
-                ) {
-                    val hcOutput = ocrEngine.recognizeSide(
-                        imagePath = prep.highContrastFile.absolutePath,
-                        sideType = side.sideType,
-                        sideIndex = sideIndex
-                    )
-                    sideOutput = combineSideOutputs(sideOutput, hcOutput)
-                }
+                        sideOutput.fullText.trim().length < 15)
 
-                // 3. Rotation retry (90°, 180°, 270°) if text is still very sparse (< 10 chars)
-                if (sideOutput.fullText.trim().length < 10 && prep != null) {
-                    for (deg in listOf(90, 180, 270)) {
-                        val rotFile = File(cacheDir, "${prep.standardFile.nameWithoutExtension}_rot$deg.jpg")
-                        tempFilesToCleanup.add(rotFile)
-                        if (ImagePreprocessor.createRotatedVariant(prep.standardFile, deg, rotFile)) {
-                            val rotOutput = ocrEngine.recognizeSide(
-                                imagePath = rotFile.absolutePath,
+                if (needsLocalFallbacks) {
+                    val prep = ImagePreprocessor.preprocessImage(side.imagePath, cacheDir)
+                    if (prep != null) {
+                        tempFilesToCleanup.add(prep.standardFile)
+                        tempFilesToCleanup.add(prep.highContrastFile)
+
+                        // Standard grayscale pass if primary produced little or no text
+                        if (sideOutput.fullText.trim().length < 15) {
+                            val stdOutput = ocrEngine.recognizeSide(
+                                imagePath = prep.standardFile.absolutePath,
                                 sideType = side.sideType,
                                 sideIndex = sideIndex
                             )
-                            if (rotOutput.fullText.trim().length > sideOutput.fullText.trim().length) {
-                                // Map bounding boxes back from rotated frame to upright frame
-                                val mappedLines = rotOutput.lines.map { line ->
-                                    line.copy(
-                                        boundingBox = line.boundingBox?.let {
-                                            ImagePreprocessor.mapBoundingBoxFromRotatedFrame(it, deg)
-                                        }
+                            sideOutput = combineSideOutputs(sideOutput, stdOutput)
+                        }
+
+                        // High-contrast pass for faint or dot-matrix embossed EXP / LOT stamps
+                        val hcOutput = ocrEngine.recognizeSide(
+                            imagePath = prep.highContrastFile.absolutePath,
+                            sideType = side.sideType,
+                            sideIndex = sideIndex
+                        )
+                        sideOutput = combineSideOutputs(sideOutput, hcOutput)
+
+                        // Rotation retry (90°, 180°, 270°) if text is still sparse
+                        if (sideOutput.fullText.trim().length < 10) {
+                            for (deg in listOf(90, 180, 270)) {
+                                val rotFile = File(cacheDir, "${prep.standardFile.nameWithoutExtension}_rot$deg.jpg")
+                                tempFilesToCleanup.add(rotFile)
+                                if (ImagePreprocessor.createRotatedVariant(prep.standardFile, deg, rotFile)) {
+                                    val rotOutput = ocrEngine.recognizeSide(
+                                        imagePath = rotFile.absolutePath,
+                                        sideType = side.sideType,
+                                        sideIndex = sideIndex
                                     )
+                                    if (rotOutput.fullText.trim().length > sideOutput.fullText.trim().length) {
+                                        val mappedLines = rotOutput.lines.map { line ->
+                                            line.copy(
+                                                boundingBox = line.boundingBox?.let {
+                                                    ImagePreprocessor.mapBoundingBoxFromRotatedFrame(it, deg)
+                                                }
+                                            )
+                                        }
+                                        sideOutput = combineSideOutputs(
+                                            sideOutput,
+                                            rotOutput.copy(lines = mappedLines)
+                                        )
+                                    }
                                 }
-                                sideOutput = rotOutput.copy(lines = mappedLines)
                             }
+                        }
+
+                        // If local retries recovered readable text, clear any earlier transient error
+                        if (sideOutput.lines.isNotEmpty() && sideOutput.errorMessage != null) {
+                            sideOutput = sideOutput.copy(errorMessage = null)
                         }
                     }
                 }
 
+                // Only record an extraction error if this side still produced zero lines
+                if (sideOutput.lines.isEmpty()) {
+                    sideOutput.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                        extractionErrors.add(err)
+                    }
+                }
+
                 sideOutputs.add(sideOutput)
-                val extracted = fieldExtractor.extractFromSide(sideOutput)
-                allCandidates.addAll(extracted)
+                val ruleCandidates = fieldExtractor.extractFromSide(sideOutput)
+                val mergedSideCandidates = combineSideCandidates(
+                    structured = sideOutput.structuredCandidates,
+                    ruleBased = ruleCandidates
+                )
+                allCandidates.addAll(mergedSideCandidates)
             }
         } finally {
-            // Always clean up temporary preprocessed/rotated files
             for (tempFile in tempFilesToCleanup) {
                 runCatching { if (tempFile.exists()) tempFile.delete() }
             }
         }
 
-        multiSideMerger.merge(
+        val result = multiSideMerger.merge(
             capturedSides = boundedSides,
             sideOutputs = sideOutputs,
             rawCandidates = allCandidates
+        )
+        result.copy(
+            extractionError = extractionErrors.distinct().takeIf { it.isNotEmpty() }?.joinToString("\n")
         )
     }
 
@@ -134,7 +169,12 @@ class BoxScanService(
         capturedSides: List<CapturedSide>,
         sideOutputs: List<OcrSideOutput>
     ): BoxScanResult {
-        val allCandidates = sideOutputs.flatMap { fieldExtractor.extractFromSide(it) }
+        val allCandidates = sideOutputs.flatMap { sideOut ->
+            combineSideCandidates(
+                structured = sideOut.structuredCandidates,
+                ruleBased = fieldExtractor.extractFromSide(sideOut)
+            )
+        }
         return multiSideMerger.merge(
             capturedSides = capturedSides,
             sideOutputs = sideOutputs,
@@ -142,14 +182,39 @@ class BoxScanService(
         )
     }
 
+    /**
+     * Combines structured grounded candidates with rule-based [FieldExtractor] candidates
+     * on the same side, avoiding double-counting identical normalized values within the same side
+     * while letting the stronger grounded candidate represent that side cleanly.
+     */
+    private fun combineSideCandidates(
+        structured: List<FieldCandidate>,
+        ruleBased: List<FieldCandidate>
+    ): List<FieldCandidate> {
+        if (structured.isEmpty()) return ruleBased
+        if (ruleBased.isEmpty()) return structured
+
+        val combined = LinkedHashMap<Pair<com.example.boxscan.models.BoxScanField, String>, FieldCandidate>()
+        for (cand in structured + ruleBased) {
+            val key = cand.field to cand.normalizedValue
+            val existing = combined[key]
+            if (existing == null || cand.confidence > existing.confidence) {
+                combined[key] = cand
+            }
+        }
+        return combined.values.toList()
+    }
+
     private fun combineSideOutputs(primary: OcrSideOutput, secondary: OcrSideOutput): OcrSideOutput {
         val existingTexts = primary.lines.map { it.text.trim() }.toSet()
         val additionalLines = secondary.lines.filter { it.text.trim().isNotEmpty() && it.text.trim() !in existingTexts }
-        if (additionalLines.isEmpty()) return primary
-        val mergedLines = primary.lines + additionalLines
+        val mergedCandidates = combineSideCandidates(primary.structuredCandidates, secondary.structuredCandidates)
+        val mergedLines = if (additionalLines.isEmpty()) primary.lines else primary.lines + additionalLines
         return primary.copy(
             lines = mergedLines,
-            fullText = mergedLines.joinToString("\n") { it.text }
+            fullText = mergedLines.joinToString("\n") { it.text },
+            structuredCandidates = mergedCandidates,
+            errorMessage = if (mergedLines.isNotEmpty()) null else (primary.errorMessage ?: secondary.errorMessage)
         )
     }
 

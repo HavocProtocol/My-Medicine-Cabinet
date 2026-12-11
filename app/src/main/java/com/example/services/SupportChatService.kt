@@ -6,11 +6,14 @@ import com.example.data.AppDao
 import com.example.data.ProcessedTelegramUpdate
 import com.example.data.SupportConversation
 import com.example.data.SupportMessage
+import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -25,22 +28,24 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class TelegramSupportConfig(
-    val botToken: String = BuildConfig.TELEGRAM_BOT_TOKEN,
-    val supportChatId: Long? = BuildConfig.TELEGRAM_SUPPORT_CHAT_ID.trim().toLongOrNull(),
-    val webhookSecret: String = BuildConfig.TELEGRAM_WEBHOOK_SECRET,
+    val botToken: String = BuildConfig.TELEGRAM_BOT_TOKEN.trim().removeSurrounding("\"").trim(),
+    val supportChatId: Long? = BuildConfig.TELEGRAM_SUPPORT_CHAT_ID.trim().removeSurrounding("\"").trim().toLongOrNull(),
+    val webhookSecret: String = BuildConfig.TELEGRAM_WEBHOOK_SECRET.trim().removeSurrounding("\"").trim(),
     val authorizedUserIds: Set<Long> = parseAuthorizedUserIds(BuildConfig.TELEGRAM_AUTHORIZED_USER_IDS)
 ) {
     fun isConfigured(): Boolean {
         return botToken.isNotBlank() &&
             botToken != "MY_TELEGRAM_BOT_TOKEN" &&
             supportChatId != null &&
-            supportChatId != 0L
+            supportChatId != 0L &&
+            supportChatId != -1001234567890L
     }
 
     companion object {
         fun parseAuthorizedUserIds(raw: String?): Set<Long> {
-            if (raw.isNullOrBlank()) return emptySet()
-            return raw.split(",")
+            val cleaned = raw?.trim()?.removeSurrounding("\"")?.trim()
+            if (cleaned.isNullOrBlank() || cleaned == "100001,100002") return emptySet()
+            return cleaned.split(",")
                 .mapNotNull { it.trim().toLongOrNull() }
                 .toSet()
         }
@@ -62,6 +67,26 @@ interface TelegramBotTransport {
         text: String,
         messageThreadId: Int? = null
     ): TelegramSendResponse
+
+    suspend fun sendHtmlMessage(
+        botToken: String,
+        chatId: Long,
+        htmlText: String,
+        messageThreadId: Int? = null
+    ): TelegramSendResponse = sendMessage(botToken, chatId, htmlText, messageThreadId)
+
+    suspend fun sendPhoto(
+        botToken: String,
+        chatId: Long,
+        fileName: String,
+        mimeType: String,
+        photoBytes: ByteArray,
+        captionHtml: String = "",
+        messageThreadId: Int? = null
+    ): TelegramSendResponse = TelegramSendResponse(
+        ok = false,
+        errorDescription = "Photo upload not implemented on this transport"
+    )
 
     suspend fun createForumTopic(
         botToken: String,
@@ -90,17 +115,48 @@ interface TelegramBotTransport {
 }
 
 class OkHttpTelegramBotTransport(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient = SharedClient
 ) : TelegramBotTransport {
+
+    companion object {
+        val SharedClient: OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     override suspend fun sendMessage(
         botToken: String,
         chatId: Long,
         text: String,
+        messageThreadId: Int?
+    ): TelegramSendResponse = sendFormattedMessage(
+        botToken = botToken,
+        chatId = chatId,
+        text = text,
+        parseMode = null,
+        messageThreadId = messageThreadId
+    )
+
+    override suspend fun sendHtmlMessage(
+        botToken: String,
+        chatId: Long,
+        htmlText: String,
+        messageThreadId: Int?
+    ): TelegramSendResponse = sendFormattedMessage(
+        botToken = botToken,
+        chatId = chatId,
+        text = htmlText,
+        parseMode = "HTML",
+        messageThreadId = messageThreadId
+    )
+
+    private suspend fun sendFormattedMessage(
+        botToken: String,
+        chatId: Long,
+        text: String,
+        parseMode: String?,
         messageThreadId: Int?
     ): TelegramSendResponse = withContext(Dispatchers.IO) {
         try {
@@ -108,6 +164,9 @@ class OkHttpTelegramBotTransport(
                 put("chat_id", chatId)
                 put("text", text)
                 put("disable_web_page_preview", true)
+                if (!parseMode.isNullOrBlank()) {
+                    put("parse_mode", parseMode)
+                }
                 if (messageThreadId != null && messageThreadId > 0) {
                     put("message_thread_id", messageThreadId)
                 }
@@ -164,6 +223,74 @@ class OkHttpTelegramBotTransport(
         }
     }
 
+    override suspend fun sendPhoto(
+        botToken: String,
+        chatId: Long,
+        fileName: String,
+        mimeType: String,
+        photoBytes: ByteArray,
+        captionHtml: String,
+        messageThreadId: Int?
+    ): TelegramSendResponse = withContext(Dispatchers.IO) {
+        try {
+            val multipartBuilder = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", chatId.toString())
+            if (captionHtml.isNotBlank()) {
+                multipartBuilder.addFormDataPart("caption", captionHtml.take(1024))
+                multipartBuilder.addFormDataPart("parse_mode", "HTML")
+            }
+            if (messageThreadId != null && messageThreadId > 0) {
+                multipartBuilder.addFormDataPart("message_thread_id", messageThreadId.toString())
+            }
+            multipartBuilder.addFormDataPart(
+                "photo",
+                fileName.ifBlank { "screenshot.jpg" },
+                photoBytes.toRequestBody(mimeType.ifBlank { "image/jpeg" }.toMediaType())
+            )
+
+            val request = Request.Builder()
+                .url("https://api.telegram.org/bot$botToken/sendPhoto")
+                .post(multipartBuilder.build())
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val respBody = response.body?.string().orEmpty()
+                if (respBody.isBlank()) {
+                    return@withContext TelegramSendResponse(
+                        ok = false,
+                        errorDescription = "Empty photo response from Telegram API (HTTP ${response.code})."
+                    )
+                }
+                val json = JSONObject(respBody)
+                if (json.optBoolean("ok", false)) {
+                    val resultObj = json.optJSONObject("result")
+                    val msgId = resultObj?.optLong("message_id")?.takeIf { it != 0L }
+                    val returnedChatId = resultObj?.optJSONObject("chat")?.optLong("id") ?: chatId
+                    TelegramSendResponse(
+                        ok = true,
+                        telegramMessageId = msgId,
+                        telegramChatId = returnedChatId
+                    )
+                } else {
+                    val migratedId = json.optJSONObject("parameters")
+                        ?.optLong("migrate_to_chat_id", 0L)
+                        ?.takeIf { it != 0L }
+                    TelegramSendResponse(
+                        ok = false,
+                        migratedToChatId = migratedId,
+                        errorDescription = json.optString("description", "Failed to upload screenshot (HTTP ${response.code})")
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            TelegramSendResponse(
+                ok = false,
+                errorDescription = "Network error uploading photo to Telegram: ${e.message ?: "Connection failed"}"
+            )
+        }
+    }
+
     override suspend fun createForumTopic(
         botToken: String,
         chatId: Long,
@@ -184,7 +311,33 @@ class OkHttpTelegramBotTransport(
                 val respBody = response.body?.string().orEmpty()
                 if (respBody.isBlank()) return@withContext null
                 val json = JSONObject(respBody)
-                if (!json.optBoolean("ok", false)) return@withContext null
+                if (!json.optBoolean("ok", false)) {
+                    val migratedId = json.optJSONObject("parameters")
+                        ?.optLong("migrate_to_chat_id", 0L)
+                        ?.takeIf { it != 0L }
+                    if (migratedId != null && migratedId != chatId) {
+                        SupportChatService.registerMigratedSupergroup(chatId, migratedId)
+                        val retryPayload = JSONObject().apply {
+                            put("chat_id", migratedId)
+                            put("name", name.take(128))
+                        }
+                        val retryBody = retryPayload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                        val retryReq = Request.Builder()
+                            .url("https://api.telegram.org/bot$botToken/createForumTopic")
+                            .post(retryBody)
+                            .build()
+                        client.newCall(retryReq).execute().use { retryResp ->
+                            val retryStr = retryResp.body?.string().orEmpty()
+                            if (retryStr.isBlank()) return@withContext null
+                            val retryJson = JSONObject(retryStr)
+                            if (!retryJson.optBoolean("ok", false)) return@withContext null
+                            return@withContext retryJson.optJSONObject("result")
+                                ?.optInt("message_thread_id", 0)
+                                ?.takeIf { it > 0 }
+                        }
+                    }
+                    return@withContext null
+                }
                 json.optJSONObject("result")
                     ?.optInt("message_thread_id", 0)
                     ?.takeIf { it > 0 }
@@ -318,10 +471,27 @@ class WebhookAuthenticationException(message: String) : SecurityException(messag
 class SupportChatService(
     private val dao: AppDao,
     private val transport: TelegramBotTransport = OkHttpTelegramBotTransport(),
-    private val configProvider: () -> TelegramSupportConfig = { TelegramSupportConfig() }
+    private val configProvider: () -> TelegramSupportConfig = { TelegramSupportConfig() },
+    private val backendBaseUrlProvider: () -> String = { BuildConfig.BACKEND_API_BASE_URL },
+    private val authTokenProvider: suspend () -> String? = {
+        runCatching {
+            FirebaseAuth.getInstance().currentUser?.getIdToken(false)?.await()?.token
+        }.getOrNull()
+    }
 ) {
     private val sendMutex = Mutex()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
+
+    private fun normalizedBackendUrl(): String =
+        backendBaseUrlProvider().trim().removeSurrounding("\"").trim().trimEnd('/')
+
+    private suspend fun shouldUseBackendRelay(): Pair<String, String>? {
+        if (transport !is OkHttpTelegramBotTransport) return null
+        val baseUrl = normalizedBackendUrl()
+        if (baseUrl.isBlank()) return null
+        val token = authTokenProvider()?.takeIf { it.isNotBlank() } ?: return null
+        return baseUrl to token
+    }
 
     companion object {
         const val MAX_MESSAGE_LENGTH = 2000
@@ -329,10 +499,7 @@ class SupportChatService(
 
         // Maps legacy regular group IDs (positive or negative) to their upgraded supergroup ID
         // when Telegram Topics (Forum mode) is enabled on the group.
-        private val migratedSupergroupMap = ConcurrentHashMap<Long, Long>().apply {
-            put(5536710598L, -1003956666941L)
-            put(-5536710598L, -1003956666941L)
-        }
+        private val migratedSupergroupMap = ConcurrentHashMap<Long, Long>()
 
         fun registerMigratedSupergroup(oldChatId: Long, newSupergroupChatId: Long) {
             migratedSupergroupMap[oldChatId] = newSupergroupChatId
@@ -479,19 +646,38 @@ class SupportChatService(
         )
         dao.updateSupportConversation(closedConversation)
 
-        val config = configProvider()
-        val supportChatId = config.supportChatId
-        if (config.isConfigured() && supportChatId != null) {
-            val targetChatId = resolveTargetChatId(supportChatId)
-            val topicId = active.telegramTopicId?.takeIf { it > 0 }
-            if (topicId != null) {
-                // Lock/close the dedicated Forum Topic in Telegram while keeping its conversation history intact
-                runCatching {
-                    transport.closeForumTopic(
-                        botToken = config.botToken,
-                        chatId = targetChatId,
-                        messageThreadId = topicId
-                    )
+        val relay = shouldUseBackendRelay()
+        if (relay != null) {
+            val (baseUrl, idToken) = relay
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val payload = JSONObject().apply {
+                        put("conversationUid", active.conversationUid)
+                        if (active.telegramTopicId != null) put("messageThreadId", active.telegramTopicId)
+                    }
+                    val req = Request.Builder()
+                        .url("$baseUrl/telegram/support/close")
+                        .addHeader("Authorization", "Bearer $idToken")
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    OkHttpTelegramBotTransport.SharedClient.newCall(req).execute().close()
+                }
+            }
+        } else {
+            val config = configProvider()
+            val supportChatId = config.supportChatId
+            if (config.isConfigured() && supportChatId != null) {
+                val targetChatId = resolveTargetChatId(supportChatId)
+                val topicId = active.telegramTopicId?.takeIf { it > 0 }
+                if (topicId != null) {
+                    // Lock/close the dedicated Forum Topic in Telegram while keeping its conversation history intact
+                    runCatching {
+                        transport.closeForumTopic(
+                            botToken = config.botToken,
+                            chatId = targetChatId,
+                            messageThreadId = topicId
+                        )
+                    }
                 }
             }
         }
@@ -784,12 +970,79 @@ class SupportChatService(
         message: SupportMessage,
         nowMillis: Long
     ): Result<SupportMessage> {
+        val relay = shouldUseBackendRelay()
+        if (relay != null) {
+            val (baseUrl, idToken) = relay
+            val conversation = dao.getSupportConversationByUid(message.conversationUid)
+                ?: dao.getSupportConversationById(message.conversationId, message.userId)
+            val userRef = conversation?.userReference ?: generateOpaqueUserReference(message.userId)
+            val relayResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val payload = JSONObject().apply {
+                        put("conversationUid", message.conversationUid)
+                        put("messageText", message.messageText)
+                        put("userReference", userRef)
+                        put("clientIdempotencyKey", message.clientIdempotencyKey)
+                        if (conversation?.telegramTopicId != null) {
+                            put("messageThreadId", conversation.telegramTopicId)
+                        }
+                    }
+                    val req = Request.Builder()
+                        .url("$baseUrl/telegram/support/messages")
+                        .addHeader("Authorization", "Bearer $idToken")
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    OkHttpTelegramBotTransport.SharedClient.newCall(req).execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        val json = runCatching { JSONObject(bodyStr) }.getOrNull() ?: JSONObject()
+                        if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                            throw IllegalStateException(
+                                json.optString("message", "Backend support relay failed (HTTP ${resp.code}).")
+                            )
+                        }
+                        Triple(
+                            json.optLong("telegramChatId"),
+                            json.optLong("telegramMessageId"),
+                            json.optInt("messageThreadId")
+                        )
+                    }
+                }
+            }
+            return relayResult.fold(
+                onSuccess = { (tgChatId, tgMsgId, threadId) ->
+                    if (conversation != null && threadId > 0 && conversation.telegramTopicId != threadId) {
+                        dao.updateSupportConversation(
+                            conversation.copy(telegramTopicId = threadId, updatedAt = nowMillis)
+                        )
+                    }
+                    val confirmed = message.copy(
+                        deliveryStatus = "SENT_TO_TELEGRAM",
+                        telegramChatId = tgChatId.takeIf { it != 0L },
+                        telegramMessageId = tgMsgId.takeIf { it != 0L },
+                        errorMessage = null,
+                        updatedAt = nowMillis
+                    )
+                    dao.updateSupportMessage(confirmed)
+                    Result.success(confirmed)
+                },
+                onFailure = { err ->
+                    val failed = message.copy(
+                        deliveryStatus = "FAILED",
+                        errorMessage = err.message ?: "Failed to relay support message.",
+                        updatedAt = nowMillis
+                    )
+                    dao.updateSupportMessage(failed)
+                    Result.failure(err)
+                }
+            )
+        }
+
         val config = configProvider()
         val supportChatId = config.supportChatId
         if (!config.isConfigured() || supportChatId == null) {
             val failed = message.copy(
                 deliveryStatus = "FAILED",
-                errorMessage = "Telegram Bot credentials are not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_SUPPORT_CHAT_ID in Secrets.",
+                errorMessage = "Telegram Bot credentials are not configured. Set BACKEND_API_BASE_URL or Telegram Secrets.",
                 updatedAt = nowMillis
             )
             dao.updateSupportMessage(failed)
@@ -815,6 +1068,24 @@ class SupportChatService(
                 conversation = conversation,
                 nowMillis = nowMillis
             )
+            if (topicId != null && topicId > 0) {
+                registerMigratedSupergroup(supportChatId, targetChatId)
+            }
+        }
+        if ((topicId == null || topicId <= 0) && supportChatId > 0) {
+            val supergroupCandidate = "-100$supportChatId".toLongOrNull()
+            if (supergroupCandidate != null) {
+                targetChatId = resolveTargetChatId(supergroupCandidate)
+                topicId = ensureTopicForConversation(
+                    botToken = config.botToken,
+                    targetChatId = targetChatId,
+                    conversation = conversation,
+                    nowMillis = nowMillis
+                )
+                if (topicId != null && topicId > 0) {
+                    registerMigratedSupergroup(supportChatId, targetChatId)
+                }
+            }
         }
 
         // Strict Topic Isolation (Section 6): NEVER send user messages to the general channel (messageThreadId == null).
@@ -947,6 +1218,77 @@ class SupportChatService(
     suspend fun pollIncomingUpdates(
         nowMillis: Long = System.currentTimeMillis()
     ): Result<List<InboundUpdateResult>> {
+        val relay = shouldUseBackendRelay()
+        if (relay != null) {
+            val (baseUrl, idToken) = relay
+            return withContext(Dispatchers.IO) {
+                runCatching {
+                    val uid = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
+                        ?: return@runCatching emptyList<InboundUpdateResult>()
+                    val activeConv = dao.getActiveSupportConversationForUser(uid)
+                        ?: return@runCatching emptyList<InboundUpdateResult>()
+                    val req = Request.Builder()
+                        .url("$baseUrl/telegram/support/updates?conversationUid=${activeConv.conversationUid}")
+                        .addHeader("Authorization", "Bearer $idToken")
+                        .get()
+                        .build()
+                    OkHttpTelegramBotTransport.SharedClient.newCall(req).execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        val json = runCatching { JSONObject(bodyStr) }.getOrNull() ?: JSONObject()
+                        if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                            throw IllegalStateException(
+                                json.optString("message", "Failed to poll support updates (HTTP ${resp.code}).")
+                            )
+                        }
+                        val msgsArr = json.optJSONArray("messages") ?: JSONArray()
+                        val routed = mutableListOf<InboundUpdateResult>()
+                        for (i in 0 until msgsArr.length()) {
+                            val item = msgsArr.optJSONObject(i) ?: continue
+                            if (item.optString("senderType") != "SUPPORT_AGENT") continue
+                            val remoteId = item.optString("messageId").ifBlank { "relay_$i" }
+                            val idemKey = "relay_$remoteId"
+                            if (dao.getSupportMessageByIdempotencyKey(idemKey) != null) continue
+                            val replyMsg = SupportMessage(
+                                conversationId = activeConv.id,
+                                conversationUid = activeConv.conversationUid,
+                                userId = activeConv.userId,
+                                senderType = "SUPPORT_AGENT",
+                                senderName = item.optString("senderName", "Support"),
+                                senderTelegramUserId = item.optLong("senderTelegramUserId").takeIf { it > 0L },
+                                messageText = sanitizeMessageText(item.optString("messageText")).take(MAX_MESSAGE_LENGTH),
+                                deliveryStatus = "DELIVERED",
+                                clientIdempotencyKey = idemKey,
+                                telegramMessageId = item.optLong("telegramMessageId").takeIf { it > 0L },
+                                telegramUpdateId = item.optLong("telegramUpdateId").takeIf { it > 0L },
+                                createdAt = item.optLong("createdAtMillis", nowMillis),
+                                updatedAt = nowMillis
+                            )
+                            val inserted = dao.insertSupportMessageIgnore(replyMsg).toInt()
+                            val saved = if (inserted > 0) replyMsg.copy(id = inserted) else replyMsg
+                            routed.add(
+                                InboundUpdateResult.RoutedReply(
+                                    conversationUid = activeConv.conversationUid,
+                                    userId = activeConv.userId,
+                                    supportMessage = saved
+                                )
+                            )
+                        }
+                        if (routed.isNotEmpty()) {
+                            dao.updateSupportConversation(
+                                activeConv.copy(
+                                    status = "REPLIED",
+                                    updatedAt = nowMillis,
+                                    lastMessagePreview = (routed.last() as InboundUpdateResult.RoutedReply)
+                                        .supportMessage.messageText.take(120)
+                                )
+                            )
+                        }
+                        routed
+                    }
+                }
+            }
+        }
+
         val config = configProvider()
         if (!config.isConfigured()) {
             return Result.failure(IllegalStateException("Telegram Bot API is not configured."))

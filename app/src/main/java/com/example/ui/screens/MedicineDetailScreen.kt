@@ -8,6 +8,8 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +27,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -35,12 +39,18 @@ import com.example.data.InventoryItem
 import com.example.data.MedicationRefillClassification
 import com.example.safety.ExpiryService
 import com.example.safety.MedicineExpirationStatus
+import com.example.schedule.ScheduleFrequency
+import com.example.ui.components.DosageFrequencySelector
+import com.example.ui.components.MonthYearPickerDialog
+import com.example.ui.components.encodeDaysMask
+import com.example.ui.components.formatDosageFrequencySummary
+import com.example.ui.components.formatMedicineFrequencySummary
+import com.example.ui.components.parseDaysMask
 import com.example.ui.utils.getLocalizedName
 import com.example.ui.viewmodels.AppViewModel
-import java.text.SimpleDateFormat
-import java.util.*
+import java.time.YearMonth
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MedicineDetailScreen(
     medicineId: Int,
@@ -70,7 +80,6 @@ fun MedicineDetailScreen(
     } ?: MedicineExpirationStatus.ACTIVE
     val isExpired = expStatus == MedicineExpirationStatus.EXPIRED
     val isExpiringSoon = expStatus == MedicineExpirationStatus.EXPIRING_SOON
-    val dateFormatter = remember { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
 
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showLogUsageDialog by remember { mutableStateOf(false) }
@@ -84,11 +93,14 @@ fun MedicineDetailScreen(
                 appendLine("${context.getString(R.string.strength)}: ${medicine.strength}")
             }
             appendLine("${context.getString(R.string.form_label)}: ${getLocalizedForm(medicine.form, context)}")
+            formatMedicineFrequencySummary(context, medicine)?.let { freqSummary ->
+                appendLine(context.getString(R.string.dosage_frequency_label_value, freqSummary))
+            }
             val currentUnit = getLocalizedUnit(inventory?.unit, context)
             val qtyText = if (inventory != null) "${inventory.quantity} $currentUnit" else context.getString(R.string.not_recorded)
             appendLine("${context.getString(R.string.remaining_quantity)}: $qtyText")
             if (inventory != null) {
-                appendLine("${context.getString(R.string.expiry_date)}: ${dateFormatter.format(Date(inventory.expiryDate))}")
+                appendLine("${context.getString(R.string.expiry_date)}: ${ExpiryService.formatExpiryMonthYear(inventory.expiryDate)}")
                 if (!inventory.storageLocation.isNullOrBlank()) {
                     appendLine("${context.getString(R.string.storage_location)}: ${getLocalizedStorageLocation(inventory.storageLocation, context)}")
                 }
@@ -111,7 +123,7 @@ fun MedicineDetailScreen(
             context.startActivity(chooserIntent)
         } catch (_: Exception) {
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clip = ClipData.newPlainText("Medicine Details", shareText)
+            val clip = ClipData.newPlainText(context.getString(R.string.medicine_detail_title), shareText)
             clipboard?.setPrimaryClip(clip)
             Toast.makeText(
                 context,
@@ -135,7 +147,8 @@ fun MedicineDetailScreen(
                     Text(
                         text = medicine?.tradeName ?: stringResource(R.string.medicine_detail_title),
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 },
                 navigationIcon = {
@@ -185,11 +198,17 @@ fun MedicineDetailScreen(
                 )
             }
         } else {
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .imePadding()
+                    .imePadding(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 600.dp)
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -218,9 +237,9 @@ fun MedicineDetailScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(8.dp))
-                        Row(
+                        FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             // Form Badge
                             SuggestionChip(
@@ -251,6 +270,22 @@ fun MedicineDetailScreen(
                                     )
                                 )
                             }
+
+                            // Saved Dosage Frequency badge
+                            formatMedicineFrequencySummary(context, medicine)?.let { freqLabel ->
+                                SuggestionChip(
+                                    onClick = {},
+                                    label = {
+                                        Text(
+                                            text = freqLabel,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    colors = SuggestionChipDefaults.suggestionChipColors(
+                                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f)
+                                    )
+                                )
+                            }
                         }
 
                         // Categories Chips
@@ -259,9 +294,10 @@ fun MedicineDetailScreen(
                         }
                         if (assignedCats.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(6.dp))
-                            Row(
+                            FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 assignedCats.forEach { cat ->
                                     AssistChip(
@@ -370,6 +406,15 @@ fun MedicineDetailScreen(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                         }
+                        formatMedicineFrequencySummary(context, medicine)?.let { freqLabel ->
+                            Text(
+                                text = stringResource(R.string.dosage_frequency_label_value, freqLabel),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
                         if (inventory != null) {
                             val unitStr = getLocalizedUnit(inventory.unit, context)
                             Text(
@@ -379,8 +424,13 @@ fun MedicineDetailScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.height(6.dp))
+                            val localizedExpStatus = when (expStatus) {
+                                MedicineExpirationStatus.ACTIVE -> stringResource(R.string.valid_badge)
+                                MedicineExpirationStatus.EXPIRING_SOON -> stringResource(R.string.expiring_soon)
+                                MedicineExpirationStatus.EXPIRED -> stringResource(R.string.expired_badge)
+                            }
                             Text(
-                                text = "${stringResource(R.string.expiry_date)}: ${dateFormatter.format(Date(inventory.expiryDate))} (${expStatus.key})",
+                                text = "${stringResource(R.string.expiry_date)}: ${ExpiryService.formatExpiryMonthYear(inventory.expiryDate)} ($localizedExpStatus)",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -449,9 +499,10 @@ fun MedicineDetailScreen(
                     Button(
                         shape = RoundedCornerShape(14.dp),
                         onClick = { showLogUsageDialog = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp),
+                            .heightIn(min = 52.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                     ) {
                         Icon(Icons.Default.Remove, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -459,7 +510,10 @@ fun MedicineDetailScreen(
                         Text(
                             text = stringResource(R.string.log_used_quantity),
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
                         )
                     }
 
@@ -468,9 +522,10 @@ fun MedicineDetailScreen(
                         onClick = {
                             onNavigateToMedInfo(medicine.tradeName, medicine.scientificName ?: "")
                         },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp),
+                            .heightIn(min = 52.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
                     ) {
                         Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -478,7 +533,10 @@ fun MedicineDetailScreen(
                         Text(
                             text = stringResource(R.string.med_info_title),
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -489,7 +547,7 @@ fun MedicineDetailScreen(
                     onClick = { onScheduleMedicine(medicine.id) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp),
+                        .heightIn(min = 50.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
                 ) {
                     Icon(Icons.Default.AlarmAdd, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -497,7 +555,10 @@ fun MedicineDetailScreen(
                     Text(
                         text = stringResource(R.string.sched_title),
                         fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
                     )
                 }
 
@@ -509,27 +570,46 @@ fun MedicineDetailScreen(
                     OutlinedButton(
                         shape = RoundedCornerShape(12.dp),
                         onClick = { showEditDialog = true },
-                        modifier = Modifier.weight(1f)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
                     ) {
                         Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.edit), fontSize = 12.sp)
+                        Text(
+                            text = stringResource(R.string.edit),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     OutlinedButton(
                         shape = RoundedCornerShape(12.dp),
                         onClick = { shareMedicine() },
-                        modifier = Modifier.weight(1f)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
                     ) {
                         Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.share), fontSize = 12.sp)
+                        Text(
+                            text = stringResource(R.string.share),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     OutlinedButton(
                         shape = RoundedCornerShape(12.dp),
                         onClick = { showDeleteDialog = true },
-                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = MaterialTheme.colorScheme.error
                         ),
@@ -537,9 +617,15 @@ fun MedicineDetailScreen(
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.delete), fontSize = 12.sp)
+                        Text(
+                            text = stringResource(R.string.delete),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
+            }
             }
         }
     }
@@ -695,8 +781,40 @@ fun MedicineDetailScreen(
         var editRefillClassification by remember {
             mutableStateOf(MedicationRefillClassification.fromKey(medicine.refillClassification))
         }
-        var editExpiryDate by remember {
-            mutableLongStateOf(inventory?.expiryDate ?: (System.currentTimeMillis() + 365L * 24 * 60 * 60 * 1000))
+        var editExpiryYearMonth by remember {
+            mutableStateOf(
+                inventory?.expiryDate?.takeIf { it > 0L }?.let {
+                    ExpiryService.millisToExpiryYearMonth(it)
+                } ?: YearMonth.now().plusYears(1)
+            )
+        }
+        val initialEditFreq = remember(medicine) {
+            ScheduleFrequency.fromKey(medicine.dosageFrequencyType)
+        }
+        var editFrequency by remember { mutableStateOf(initialEditFreq) }
+        var editIntervalHoursText by remember {
+            mutableStateOf(
+                if (initialEditFreq == ScheduleFrequency.EVERY_X_HOURS) {
+                    (medicine.dosageIntervalValue ?: 8).toString()
+                } else "8"
+            )
+        }
+        var editIntervalDaysText by remember {
+            mutableStateOf(
+                if (initialEditFreq == ScheduleFrequency.INTERVAL_DAYS || initialEditFreq == ScheduleFrequency.CUSTOM_REPEAT) {
+                    (medicine.dosageIntervalValue ?: 2).toString()
+                } else "2"
+            )
+        }
+        var editIntervalWeeksText by remember {
+            mutableStateOf(
+                if (initialEditFreq == ScheduleFrequency.WEEKLY) {
+                    (medicine.dosageIntervalValue ?: 1).toString()
+                } else "1"
+            )
+        }
+        var editSelectedDays by remember {
+            mutableStateOf(parseDaysMask(medicine.dosageDaysMask).toSet().ifEmpty { setOf(1, 3, 5) })
         }
 
         var formMenuExpanded by remember { mutableStateOf(false) }
@@ -714,30 +832,17 @@ fun MedicineDetailScreen(
         }
 
         var showDatePicker by remember { mutableStateOf(false) }
-        val datePickerState = rememberDatePickerState(initialSelectedDateMillis = editExpiryDate)
 
         if (showDatePicker) {
-            DatePickerDialog(
-                onDismissRequest = { showDatePicker = false },
-                confirmButton = {
-                    TextButton(onClick = {
-                        datePickerState.selectedDateMillis?.let { pickedMillis ->
-                            val pickedLocalDate = ExpiryService.datePickerMillisToLocalDate(pickedMillis)
-                            editExpiryDate = ExpiryService.localDateToStoredExpiryMillis(pickedLocalDate)
-                        }
-                        showDatePicker = false
-                    }) {
-                        Text(stringResource(R.string.save))
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showDatePicker = false }) {
-                        Text(stringResource(R.string.cancel))
-                    }
+            MonthYearPickerDialog(
+                initialYearMonth = editExpiryYearMonth,
+                minAllowedYearMonth = null,
+                onDismiss = { showDatePicker = false },
+                onConfirm = { pickedYm ->
+                    editExpiryYearMonth = pickedYm
+                    showDatePicker = false
                 }
-            ) {
-                DatePicker(state = datePickerState)
-            }
+            )
         }
 
         Dialog(
@@ -796,15 +901,22 @@ fun MedicineDetailScreen(
                         )
 
                         // Form Selector
+                        val formInteractionSource = remember { MutableInteractionSource() }
+                        LaunchedEffect(formInteractionSource) {
+                            formInteractionSource.interactions.collect { interaction ->
+                                if (interaction is PressInteraction.Release) {
+                                    formMenuExpanded = true
+                                }
+                            }
+                        }
                         Box(modifier = Modifier.fillMaxWidth()) {
                             OutlinedTextField(
                                 value = getLocalizedForm(editForm, context),
                                 onValueChange = {},
                                 readOnly = true,
+                                interactionSource = formInteractionSource,
                                 label = { Text(stringResource(R.string.form_label)) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { formMenuExpanded = true },
+                                modifier = Modifier.fillMaxWidth(),
                                 trailingIcon = {
                                     IconButton(onClick = { formMenuExpanded = true }) {
                                         Icon(Icons.Default.ArrowDropDown, contentDescription = null)
@@ -869,21 +981,53 @@ fun MedicineDetailScreen(
                             shape = RoundedCornerShape(12.dp)
                         )
 
-                        // Expiry Date Clickable Field
+                        // Expiry Date Clickable Field (MM/YYYY)
+                        val expiryInteractionSource = remember { MutableInteractionSource() }
+                        LaunchedEffect(expiryInteractionSource) {
+                            expiryInteractionSource.interactions.collect { interaction ->
+                                if (interaction is PressInteraction.Release) {
+                                    showDatePicker = true
+                                }
+                            }
+                        }
                         OutlinedTextField(
-                            value = dateFormatter.format(Date(editExpiryDate)),
+                            value = ExpiryService.formatExpiryMonthYear(editExpiryYearMonth),
                             onValueChange = {},
                             readOnly = true,
-                            label = { Text(stringResource(R.string.expiry_date)) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showDatePicker = true },
+                            interactionSource = expiryInteractionSource,
+                            label = { Text("${stringResource(R.string.expiry_date)} (${stringResource(R.string.expiry_month_year_format_hint)})") },
+                            supportingText = { Text(stringResource(R.string.expiry_rule_first_of_month_hint)) },
+                            modifier = Modifier.fillMaxWidth(),
                             trailingIcon = {
                                 IconButton(onClick = { showDatePicker = true }) {
-                                    Icon(Icons.Default.CalendarToday, contentDescription = null)
+                                    Icon(
+                                        Icons.Default.CalendarToday,
+                                        contentDescription = stringResource(R.string.pick_expiry_month_year_cd)
+                                    )
                                 }
                             },
                             shape = RoundedCornerShape(12.dp)
+                        )
+
+                        // Dosage Frequency Selector
+                        DosageFrequencySelector(
+                            selectedFrequency = editFrequency,
+                            onFrequencySelected = { editFrequency = it },
+                            intervalHoursText = editIntervalHoursText,
+                            onIntervalHoursChange = { editIntervalHoursText = it },
+                            intervalDaysText = editIntervalDaysText,
+                            onIntervalDaysChange = { editIntervalDaysText = it },
+                            intervalWeeksText = editIntervalWeeksText,
+                            onIntervalWeeksChange = { editIntervalWeeksText = it },
+                            selectedDaysOfWeek = editSelectedDays,
+                            onToggleDayOfWeek = { day ->
+                                editSelectedDays = if (editSelectedDays.contains(day)) {
+                                    editSelectedDays - day
+                                } else {
+                                    editSelectedDays + day
+                                }
+                            },
+                            testTagPrefix = "edit_med_freq"
                         )
 
                         // Storage Location
@@ -901,11 +1045,12 @@ fun MedicineDetailScreen(
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
                                 text = stringResource(R.string.needs_refrigeration),
-                                style = MaterialTheme.typography.bodyMedium
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
                             )
                             Switch(
                                 checked = editNeedsRefrig,
@@ -934,34 +1079,65 @@ fun MedicineDetailScreen(
                             Text(stringResource(R.string.cancel))
                         }
                         Spacer(modifier = Modifier.width(8.dp))
+                        val isEditFrequencyValid = when (editFrequency) {
+                            ScheduleFrequency.EVERY_X_HOURS -> editIntervalHoursText.trim().toIntOrNull()?.let { it in 1..24 } ?: false
+                            ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> editIntervalDaysText.trim().toIntOrNull()?.let { it >= 2 } ?: false
+                            ScheduleFrequency.WEEKLY -> editIntervalWeeksText.trim().toIntOrNull()?.let { it in 1..52 } ?: false
+                            ScheduleFrequency.SELECTED_DAYS -> editSelectedDays.isNotEmpty()
+                            ScheduleFrequency.DAILY, ScheduleFrequency.AS_NEEDED -> true
+                        }
+                        val isEditQuantityValid = editQuantity.trim().isEmpty() || (editQuantity.trim().toDoubleOrNull()?.let { it >= 0.0 } ?: false)
                         Button(
+                            enabled = editTradeName.isNotBlank() && isEditFrequencyValid && isEditQuantityValid,
                             onClick = {
                                 if (editTradeName.isNotBlank()) {
+                                    val storedExpiryMillis = ExpiryService.yearMonthToStoredExpiryMillis(editExpiryYearMonth)
+                                    val freqIntervalVal = when (editFrequency) {
+                                        ScheduleFrequency.EVERY_X_HOURS -> editIntervalHoursText.trim().toIntOrNull()?.coerceIn(1, 24)
+                                        ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT -> editIntervalDaysText.trim().toIntOrNull()?.coerceAtLeast(2)
+                                        ScheduleFrequency.WEEKLY -> editIntervalWeeksText.trim().toIntOrNull()?.coerceIn(1, 52)
+                                        else -> null
+                                    }
+                                    val freqDaysMask = if (editFrequency == ScheduleFrequency.SELECTED_DAYS) {
+                                        encodeDaysMask(editSelectedDays)
+                                    } else null
+                                    val freqSummary = formatDosageFrequencySummary(
+                                        context = context,
+                                        frequency = editFrequency,
+                                        intervalHours = freqIntervalVal,
+                                        intervalDays = freqIntervalVal,
+                                        intervalWeeks = freqIntervalVal,
+                                        daysMask = freqDaysMask
+                                    )
                                     val updatedMed = medicine.copy(
                                         tradeName = editTradeName.trim(),
                                         scientificName = editScientificName.trim().takeIf { it.isNotBlank() },
                                         strength = editStrength.trim().takeIf { it.isNotBlank() },
                                         form = editForm,
                                         indications = editIndications.trim().takeIf { it.isNotBlank() },
-                                        refillClassification = editRefillClassification.key
+                                        refillClassification = editRefillClassification.key,
+                                        dosageFrequencyType = editFrequency.key,
+                                        dosageIntervalValue = freqIntervalVal,
+                                        dosageDaysMask = freqDaysMask
                                     )
                                     val parsedQty = (editQuantity.toDoubleOrNull() ?: inventory?.quantity ?: 1.0).coerceAtLeast(0.0)
                                     val updatedInv = inventory?.copy(
                                         quantity = parsedQty,
-                                        expiryDate = editExpiryDate,
+                                        expiryDate = storedExpiryMillis,
                                         storageLocation = editStorageLocation.trim().takeIf { it.isNotBlank() },
-                                        needsRefrigeration = editNeedsRefrig
+                                        needsRefrigeration = editNeedsRefrig,
+                                        usageMode = freqSummary
                                     ) ?: InventoryItem(
                                         medicineId = medicine.id,
                                         familyMemberId = null,
                                         quantity = parsedQty,
                                         unit = context.getString(R.string.unit_package),
                                         purchaseDate = System.currentTimeMillis(),
-                                        expiryDate = editExpiryDate,
+                                        expiryDate = storedExpiryMillis,
                                         batchNumber = null,
                                         storageLocation = editStorageLocation.trim().takeIf { it.isNotBlank() },
                                         needsRefrigeration = editNeedsRefrig,
-                                        usageMode = null,
+                                        usageMode = freqSummary,
                                         userNotes = null
                                     )
                                     viewModel.updateMedicineWithInventory(updatedMed, updatedInv) {

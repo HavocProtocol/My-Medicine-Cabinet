@@ -28,7 +28,7 @@ class FieldExtractorTest {
         )
         val candEn = extractor.extractFromSide(sideEn).firstOrNull { it.field == BoxScanField.EXPIRY_DATE }
         assertNotNull(candEn)
-        assertEquals("2027-08-31", candEn!!.normalizedValue)
+        assertEquals("08/2027", candEn!!.normalizedValue)
 
         val sideAr = OcrSideOutput(
             sideType = PackageSideType.FLAP,
@@ -37,7 +37,7 @@ class FieldExtractorTest {
         )
         val candAr = extractor.extractFromSide(sideAr).firstOrNull { it.field == BoxScanField.EXPIRY_DATE }
         assertNotNull(candAr)
-        assertEquals("2027-08-31", candAr!!.normalizedValue)
+        assertEquals("08/2027", candAr!!.normalizedValue)
 
         val sideNextLine = OcrSideOutput(
             sideType = PackageSideType.FLAP,
@@ -49,7 +49,7 @@ class FieldExtractorTest {
         )
         val candNext = extractor.extractFromSide(sideNextLine).firstOrNull { it.field == BoxScanField.EXPIRY_DATE }
         assertNotNull(candNext)
-        assertEquals("2027-11-30", candNext!!.normalizedValue)
+        assertEquals("11/2027", candNext!!.normalizedValue)
     }
 
     @Test

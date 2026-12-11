@@ -14,9 +14,15 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.boxscan.models.MedicineDraft
 import com.example.boxscan.ui.BoxScanScreen
+import com.example.firebase.FirebaseAccountSessionState
+import com.example.services.DiagnosticLogManager
+import com.example.services.PremiumEntitlementManager
 import com.example.ui.screens.*
+import com.example.ui.viewmodels.AuthViewModel
 import java.net.URLDecoder
 import java.net.URLEncoder
 
@@ -25,6 +31,11 @@ fun AppNavigation(
     navController: NavHostController = rememberNavController()
 ) {
     val context = LocalContext.current
+    val authViewModel: AuthViewModel = viewModel()
+    val sessionState by authViewModel.sessionState.collectAsStateWithLifecycle()
+    val remoteConfig by authViewModel.remoteConfig.collectAsStateWithLifecycle()
+    val authenticatedUser = sessionState as? FirebaseAccountSessionState.Authenticated
+
     val startDest = rememberSaveable {
         val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
         val isOnboardingComplete = prefs.getBoolean("onboarding_complete", false)
@@ -66,9 +77,53 @@ fun AppNavigation(
                 onTutorial = { navController.navigate("tutorial") },
                 onNavigateToPremium = { navController.navigate("premium_subscription") },
                 onNavigateToHelpCenter = { navController.navigate("help_center") },
+                onNavigateToBugReport = {
+                    DiagnosticLogManager.currentScreenRoute = "home"
+                    navController.navigate("bug_report")
+                },
                 onMedicineClick = { id -> navController.navigate("medicine_detail/$id") },
                 onRefillNeeded = { navController.navigate("refill_needed") },
-                onOneTimeMedications = { navController.navigate("one_time_medications") }
+                onOneTimeMedications = { navController.navigate("one_time_medications") },
+                authSession = sessionState,
+                remoteBannerMessage = if (remoteConfig.maintenanceMode && remoteConfig.maintenanceMessage.isNotBlank()) {
+                    remoteConfig.maintenanceMessage
+                } else {
+                    remoteConfig.announcementBanner.takeIf { it.isNotBlank() }
+                },
+                onNavigateToAuth = { navController.navigate("auth") },
+                onNavigateToAccount = { navController.navigate("account_profile") },
+                onNavigateToAdminDashboard = { navController.navigate("admin_dashboard") }
+            )
+        }
+        composable("auth") {
+            AuthScreen(
+                onBack = { navController.popBackStack() },
+                onAuthenticated = { session ->
+                    if (session.isAdmin) {
+                        navController.navigate("admin_dashboard") {
+                            popUpTo("auth") { inclusive = true }
+                        }
+                    } else {
+                        navController.popBackStack()
+                    }
+                },
+                authViewModel = authViewModel
+            )
+        }
+        composable("account_profile") {
+            AccountProfileScreen(
+                onBack = { navController.popBackStack() },
+                onNavigateToAuth = { navController.navigate("auth") },
+                onNavigateToPremium = { navController.navigate("premium_subscription") },
+                onNavigateToAdminDashboard = { navController.navigate("admin_dashboard") },
+                authViewModel = authViewModel
+            )
+        }
+        composable("admin_dashboard") {
+            AdminDashboardScreen(
+                sessionState = sessionState,
+                onBack = { navController.popBackStack() },
+                onNavigateToAuth = { navController.navigate("auth") }
             )
         }
         composable("premium_subscription") {
@@ -77,18 +132,53 @@ fun AppNavigation(
                 onNavigateToVoiceSearch = { navController.navigate("voice") },
                 onNavigateToAISearch = { navController.navigate("aisearch") },
                 onNavigateToHelpCenter = { navController.navigate("help_center") },
-                onNavigateToSettings = { navController.navigate("settings") }
+                onNavigateToSettings = { navController.navigate("settings") },
+                authSession = sessionState,
+                onNavigateToAuth = { navController.navigate("auth") },
+                onSubscribeVerified = { planId ->
+                    if (authViewModel.isBackendConfigured()) {
+                        authViewModel.verifyAndActivateSubscription(planId).map { }
+                    } else {
+                        PremiumEntitlementManager.subscribeToPlan(context, planId).map { }
+                    }
+                },
+                onRestoreVerified = {
+                    if (authViewModel.isBackendConfigured()) {
+                        authViewModel.restoreServerSubscription().map { }
+                    } else {
+                        PremiumEntitlementManager.restorePurchases(context).map { }
+                    }
+                },
+                onCancelVerified = {
+                    if (authViewModel.isBackendConfigured()) {
+                        authViewModel.cancelServerSubscription().map { }
+                    } else {
+                        PremiumEntitlementManager.cancelSubscription(context)
+                        Result.success(Unit)
+                    }
+                }
             )
         }
         composable("help_center") {
             HelpCenterScreen(
                 onBack = { navController.popBackStack() },
                 onNavigateToPremiumSubscription = { navController.navigate("premium_subscription") },
-                onNavigateToLiveChat = { navController.navigate("live_chat") }
+                onNavigateToLiveChat = { navController.navigate("live_chat") },
+                onNavigateToBugReport = {
+                    DiagnosticLogManager.currentScreenRoute = "help_center"
+                    navController.navigate("bug_report")
+                }
+            )
+        }
+        composable("bug_report") {
+            BugReportScreen(
+                onBack = { navController.popBackStack() },
+                originScreen = DiagnosticLogManager.currentScreenRoute
             )
         }
         composable("live_chat") {
             LiveChatScreen(
+                userId = authenticatedUser?.uid ?: "default_user",
                 onBack = { navController.popBackStack() },
                 onNavigateToPremiumSubscription = {
                     navController.navigate("premium_subscription") {
@@ -235,11 +325,27 @@ fun AppNavigation(
                 onBack = { navController.popBackStack() },
                 onNavigateToTutorial = { navController.navigate("tutorial") },
                 onNavigateToPremium = { navController.navigate("premium_subscription") },
-                onNavigateToHelpCenter = { navController.navigate("help_center") }
+                onNavigateToHelpCenter = { navController.navigate("help_center") },
+                onNavigateToBugReport = {
+                    DiagnosticLogManager.currentScreenRoute = "settings"
+                    navController.navigate("bug_report")
+                },
+                authSession = sessionState,
+                onNavigateToAuth = { navController.navigate("auth") },
+                onNavigateToAccount = { navController.navigate("account_profile") },
+                onNavigateToAdminDashboard = { navController.navigate("admin_dashboard") }
             )
         }
         composable("tutorial") {
-            TutorialScreen(onBack = { navController.popBackStack() })
+            TutorialScreen(
+                onBack = { navController.popBackStack() },
+                onNavigateToRoute = { route ->
+                    if (route == "bug_report") {
+                        DiagnosticLogManager.currentScreenRoute = "tutorial"
+                    }
+                    navController.navigate(route)
+                }
+            )
         }
         composable("print") {
             PrintScreen(onBack = { navController.popBackStack() })

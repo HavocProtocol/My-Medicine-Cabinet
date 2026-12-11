@@ -77,7 +77,7 @@ class BoxScanSafetyTest {
 
         val result = service.processOcrOutputs(sides, outputs)
 
-        assertEquals("2023-01-31", result.draft.expiryDate)
+        assertEquals("01/2023", result.draft.expiryDate)
         assertTrue(result.isExpiryPast)
         assertFalse(result.draft.expiryExplicitlyConfirmed)
         assertEquals(

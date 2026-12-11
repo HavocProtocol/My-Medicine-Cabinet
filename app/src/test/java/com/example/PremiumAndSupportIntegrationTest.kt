@@ -11,8 +11,6 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.AppDao
 import com.example.data.AppDatabase
 import com.example.services.InboundUpdateResult
-import com.example.services.LocalLlmDiagnosticException
-import com.example.services.LocalLlmService
 import com.example.services.OnlineMedicineSearchGate
 import com.example.services.PremiumAccessRequiredException
 import com.example.services.PremiumEntitlementManager
@@ -182,62 +180,22 @@ class PremiumAndSupportIntegrationTest {
      * - Local LLM handles missing models, insufficient resources, model-loading failures, and unsupported configurations gracefully.
      */
     @Test
-    fun test01_unifiedPremiumEntitlementForVoiceSearchAndLocalLlm() = runBlocking {
-        // 1. Free user is blocked from all 4 Premium features
+    fun test01_unifiedPremiumEntitlementForVoiceSearchAndOnlineAi() = runBlocking {
+        // 1. Free user is blocked from all 3 Premium features
         assertFalse(PremiumEntitlementManager.isPremiumActive(context))
         assertFalse(PremiumEntitlementManager.isEntitled(context, PremiumFeature.AI_VOICE_SEARCH))
-        assertFalse(PremiumEntitlementManager.isEntitled(context, PremiumFeature.LOCAL_LLM))
         assertFalse(PremiumEntitlementManager.isEntitled(context, PremiumFeature.ONLINE_MEDICINE_SEARCH))
         assertFalse(PremiumEntitlementManager.isEntitled(context, PremiumFeature.LIVE_CHAT_SUPPORT))
         assertFalse(OnlineMedicineSearchGate.canAccessVoiceSearch(context))
-        assertFalse(OnlineMedicineSearchGate.canAccessLocalLlm(context))
+        assertFalse(OnlineMedicineSearchGate.canAccessOnlineSearch(context))
 
-        val llmService = LocalLlmService()
-
-        // Free user calling LocalLlmService.generateResponseForUser is rejected by backend/service check
-        val freeLlmAttempt = llmService.generateResponseForUser(
-            context = context,
-            hostUrl = "http://127.0.0.1:11434",
-            modelName = "llama3",
-            prompt = "What is Paracetamol?"
-        )
-        assertTrue(freeLlmAttempt.isFailure)
-        assertTrue(freeLlmAttempt.exceptionOrNull() is PremiumAccessRequiredException)
-
-        // 2. Activate unified Premium subscription -> unlocks AI Voice Search, Local LLM, Online Search, and Live Chat together
+        // 2. Activate unified Premium subscription -> unlocks AI Voice Search, Online Search, and Live Chat together
         PremiumEntitlementManager.subscribeToPlan(context, PremiumEntitlementManager.PLAN_ANNUAL_ID)
         assertTrue(PremiumEntitlementManager.isPremiumActive(context))
         assertTrue(PremiumEntitlementManager.isEntitled(context, PremiumFeature.AI_VOICE_SEARCH))
-        assertTrue(PremiumEntitlementManager.isEntitled(context, PremiumFeature.LOCAL_LLM))
         assertTrue(PremiumEntitlementManager.isEntitled(context, PremiumFeature.ONLINE_MEDICINE_SEARCH))
         assertTrue(PremiumEntitlementManager.isEntitled(context, PremiumFeature.LIVE_CHAT_SUPPORT))
-        assertEquals(4, PremiumEntitlementManager.entitledFeatures(context).size)
-
-        // 3. Verify Local LLM diagnostic error classification for missing models, insufficient resources, loading failures, and unsupported configs
-        val missingModelFailure = llmService.generateResponseForUser(
-            context = context,
-            hostUrl = "http://127.0.0.1:11434",
-            modelName = "",
-            prompt = "Test"
-        )
-        assertTrue(missingModelFailure.exceptionOrNull() is LocalLlmDiagnosticException.MissingModelException)
-
-        val unsupportedUrlFailure = llmService.generateResponseForUser(
-            context = context,
-            hostUrl = "ftp://invalid-protocol",
-            modelName = "llama3",
-            prompt = "Test"
-        )
-        assertTrue(unsupportedUrlFailure.exceptionOrNull() is LocalLlmDiagnosticException.UnsupportedConfigurationException)
-
-        val classifiedNotFound = llmService.classifyServerFailure(404, """{"error":"model 'medllama' not found"}""", "medllama")
-        assertTrue(classifiedNotFound is LocalLlmDiagnosticException.MissingModelException)
-
-        val classifiedOom = llmService.classifyServerFailure(500, """{"error":"not enough memory to allocate KV cache"}""", "llama3")
-        assertTrue(classifiedOom is LocalLlmDiagnosticException.InsufficientResourcesException)
-
-        val classifiedLoadErr = llmService.classifyServerFailure(500, """{"error":"failed to load model weights"}""", "llama3")
-        assertTrue(classifiedLoadErr is LocalLlmDiagnosticException.ModelLoadingFailureException)
+        assertEquals(3, PremiumEntitlementManager.entitledFeatures(context).size)
     }
 
     /**
@@ -322,7 +280,6 @@ class PremiumAndSupportIntegrationTest {
         }
 
         composeTestRule.onNodeWithTag("benefit_card_voice_search").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("benefit_card_local_llm").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("benefit_card_online_search").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("benefit_card_live_chat").performScrollTo().assertIsDisplayed()
 

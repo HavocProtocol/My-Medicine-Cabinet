@@ -36,8 +36,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.services.LocalLlmConfig
-import com.example.services.LocalLlmDiagnosticException
-import com.example.services.LocalLlmService
 import com.example.services.PremiumEntitlementManager
 import com.example.services.PremiumFeature
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
@@ -71,15 +69,9 @@ fun VoiceScreen(
     val micPermissionState = rememberPermissionState(Manifest.permission.RECORD_AUDIO)
     val coroutineScope = rememberCoroutineScope()
 
-    val hostUrl = remember(isPremium) { LocalLlmConfig.getHostUrl(context) }
-    val modelName = remember(isPremium) { LocalLlmConfig.getModelName(context) }
-    val llmService = remember { LocalLlmService() }
-
     var voiceState by remember { mutableStateOf(VoiceState.IDLE) }
     var statusErrorText by remember { mutableStateOf<String?>(null) }
     var textInput by remember { mutableStateOf("") }
-    var isConnected by remember { mutableStateOf<Boolean?>(null) }
-    var useCloudSearch by remember { mutableStateOf(false) }
     val welcomeMsg = stringResource(R.string.voice_welcome_message)
     var chatMessages by remember(welcomeMsg) {
         mutableStateOf(
@@ -99,10 +91,10 @@ fun VoiceScreen(
         if (isPremium) {
             tts = TextToSpeech(context) { status ->
                 if (status == TextToSpeech.SUCCESS) {
-                    tts?.language = Locale.getDefault()
+                    val activeLangCode = getActiveAppLanguageCode(context)
+                    tts?.language = Locale.forLanguageTag(activeLangCode)
                 }
             }
-            isConnected = llmService.checkConnection(hostUrl)
         }
     }
 
@@ -144,42 +136,17 @@ fun VoiceScreen(
         voiceState = VoiceState.PROCESSING
 
         coroutineScope.launch {
-            if (useCloudSearch) {
-                try {
-                    val reply = performGeminiSearch(prompt, context)
-                    chatMessages = chatMessages + ChatBubble(isUser = false, text = reply)
-                    voiceState = VoiceState.SPEAKING
-                    tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "llm_reply")
-                    voiceState = VoiceState.IDLE
-                } catch (e: Exception) {
-                    val errMsg = "${context.getString(R.string.connection_failed)}: ${e.message ?: ""}"
-                    statusErrorText = errMsg
-                    chatMessages = chatMessages + ChatBubble(isUser = false, text = errMsg)
-                    voiceState = VoiceState.ERROR
-                }
-            } else {
-                val result = llmService.generateResponseForUser(
-                    context = context,
-                    hostUrl = hostUrl,
-                    modelName = modelName,
-                    prompt = prompt,
-                    systemPrompt = "You are a professional, helpful home medicine cabinet AI assistant. Provide concise, clear, and accurate answers in the user's language. Remind the user to consult a doctor or pharmacist for medical decisions."
-                )
-
-                result.onSuccess { reply ->
-                    chatMessages = chatMessages + ChatBubble(isUser = false, text = reply)
-                    voiceState = VoiceState.SPEAKING
-                    tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "llm_reply")
-                    voiceState = VoiceState.IDLE
-                }.onFailure { err ->
-                    val fallbackMsg = when (err) {
-                        is LocalLlmDiagnosticException -> "${err.userFriendlyTitle}: ${err.message}"
-                        else -> "${context.getString(R.string.connection_failed)} (${err.message ?: ""})"
-                    }
-                    statusErrorText = fallbackMsg
-                    chatMessages = chatMessages + ChatBubble(isUser = false, text = fallbackMsg)
-                    voiceState = VoiceState.ERROR
-                }
+            try {
+                val reply = performGeminiSearch(prompt, context)
+                chatMessages = chatMessages + ChatBubble(isUser = false, text = reply)
+                voiceState = VoiceState.SPEAKING
+                tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "voice_ai_reply")
+                voiceState = VoiceState.IDLE
+            } catch (e: Exception) {
+                val errMsg = "${context.getString(R.string.connection_failed)}: ${e.message ?: ""}"
+                statusErrorText = errMsg
+                chatMessages = chatMessages + ChatBubble(isUser = false, text = errMsg)
+                voiceState = VoiceState.ERROR
             }
         }
     }
@@ -236,9 +203,16 @@ fun VoiceScreen(
             })
         }
 
+        val activeLangCode = getActiveAppLanguageCode(context)
+        val speechLocaleTag = when (activeLangCode) {
+            "ar" -> "ar-SA"
+            "fr" -> "fr-FR"
+            "de" -> "de-DE"
+            else -> "en-US"
+        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLocaleTag)
         }
         speechRecognizer?.startListening(intent)
     }
@@ -377,73 +351,6 @@ fun VoiceScreen(
                     }
                 }
             } else {
-                // Engine Switcher: Local LLM vs Cloud Gemini AI
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = !useCloudSearch,
-                        onClick = { useCloudSearch = false },
-                        label = { Text(stringResource(R.string.use_local_llm)) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Dns, contentDescription = null, modifier = Modifier.size(16.dp))
-                        },
-                        modifier = Modifier.testTag("voice_use_local_llm_chip")
-                    )
-                    FilterChip(
-                        selected = useCloudSearch,
-                        onClick = { useCloudSearch = true },
-                        label = { Text(stringResource(R.string.use_cloud_ai)) },
-                        leadingIcon = {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                        },
-                        modifier = Modifier.testTag("voice_use_cloud_ai_chip")
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Local LLM Connection Banner
-                if (!useCloudSearch) {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isConnected == true) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .background(
-                                        color = if (isConnected == true) Color(0xFF16A34A) else Color(0xFFEAB308),
-                                        shape = CircleShape
-                                    )
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (isConnected == true) stringResource(R.string.connected_to_local_llm) else stringResource(R.string.not_connected_local_llm),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "$hostUrl ($modelName)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
-                }
-
                 // Chat messages log
                 val scrollState = rememberScrollState()
                 LaunchedEffect(chatMessages.size) {

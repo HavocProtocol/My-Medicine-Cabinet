@@ -295,6 +295,21 @@ class ScheduleViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun logAsNeededDose(
+        scheduleId: Int,
+        notes: String? = null,
+        onResult: (Result<DoseRecord>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.logAsNeededDose(
+                scheduleId = scheduleId,
+                userId = _currentUserId.value,
+                notes = notes
+            )
+            onResult(res)
+        }
+    }
+
     fun markDoseSkipped(
         doseRecordId: Int,
         notes: String? = null,

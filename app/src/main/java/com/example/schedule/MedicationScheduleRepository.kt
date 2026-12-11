@@ -122,13 +122,18 @@ class MedicationScheduleRepository(
             selectedDaysMask = if (draft.frequency == ScheduleFrequency.SELECTED_DAYS) {
                 draft.selectedDaysOfWeek.sorted().joinToString(",")
             } else null,
-            intervalDays = if (draft.frequency == ScheduleFrequency.INTERVAL_DAYS ||
-                draft.frequency == ScheduleFrequency.CUSTOM_REPEAT
-            ) {
-                (draft.intervalDays ?: 1).coerceAtLeast(1)
+            intervalDays = when (draft.frequency) {
+                ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT ->
+                    (draft.intervalDays ?: 1).coerceAtLeast(1)
+                ScheduleFrequency.WEEKLY ->
+                    (draft.intervalDays ?: 7).coerceAtLeast(7)
+                else -> null
+            },
+            intervalHours = if (draft.frequency == ScheduleFrequency.EVERY_X_HOURS) {
+                (draft.intervalHours ?: 8).coerceIn(1, 24)
             } else null,
             doseTimesJson = ScheduledTimeSlot.encodeList(sortedSlots),
-            remindersEnabled = draft.remindersEnabled,
+            remindersEnabled = if (draft.frequency == ScheduleFrequency.AS_NEEDED) false else draft.remindersEnabled,
             status = ScheduleStatus.ACTIVE.key,
             blockedReason = null,
             autoDeductInventory = draft.autoDeductInventory,
@@ -228,13 +233,18 @@ class MedicationScheduleRepository(
             selectedDaysMask = if (draft.frequency == ScheduleFrequency.SELECTED_DAYS) {
                 draft.selectedDaysOfWeek.sorted().joinToString(",")
             } else null,
-            intervalDays = if (draft.frequency == ScheduleFrequency.INTERVAL_DAYS ||
-                draft.frequency == ScheduleFrequency.CUSTOM_REPEAT
-            ) {
-                (draft.intervalDays ?: 1).coerceAtLeast(1)
+            intervalDays = when (draft.frequency) {
+                ScheduleFrequency.INTERVAL_DAYS, ScheduleFrequency.CUSTOM_REPEAT ->
+                    (draft.intervalDays ?: 1).coerceAtLeast(1)
+                ScheduleFrequency.WEEKLY ->
+                    (draft.intervalDays ?: 7).coerceAtLeast(7)
+                else -> null
+            },
+            intervalHours = if (draft.frequency == ScheduleFrequency.EVERY_X_HOURS) {
+                (draft.intervalHours ?: 8).coerceIn(1, 24)
             } else null,
             doseTimesJson = ScheduledTimeSlot.encodeList(sortedSlots),
-            remindersEnabled = draft.remindersEnabled,
+            remindersEnabled = if (draft.frequency == ScheduleFrequency.AS_NEEDED) false else draft.remindersEnabled,
             status = ScheduleStatus.ACTIVE.key,
             blockedReason = null,
             autoDeductInventory = draft.autoDeductInventory,
@@ -477,7 +487,7 @@ class MedicationScheduleRepository(
 
                     notificationScheduler?.showExpirySuspendedNotification(
                         medicineName = schedule.medicineName,
-                        expiryDateIso = expiryIso,
+                        expiryDateIso = expiryEval.expiryDisplayMonthYear ?: expiryIso,
                         scheduleId = schedule.id
                     )
                 }
@@ -693,6 +703,72 @@ class MedicationScheduleRepository(
         }
 
         return Result.success(updated)
+    }
+
+    /**
+     * Logs an on-demand dose for an AS_NEEDED (PRN) schedule directly as TAKEN,
+     * checking expiry safety and optionally deducting cabinet inventory.
+     */
+    suspend fun logAsNeededDose(
+        scheduleId: Int,
+        userId: String,
+        notes: String? = null,
+        nowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Result<DoseRecord> {
+        val schedule = dao.getScheduleById(scheduleId, userId)
+            ?: return Result.failure(IllegalArgumentException("Schedule not found"))
+        val latestExpiry = resolveExpiryMillis(
+            medicineId = schedule.medicineId,
+            inventoryItemId = schedule.inventoryItemId,
+            fallbackRecordedExpiry = schedule.recordedExpiryDateMillis
+        )
+        val expiryEval = MedicationScheduleEngine.evaluateExpirySafety(
+            medicineName = schedule.medicineName,
+            expiryDateMillis = latestExpiry,
+            referenceTimeMillis = nowMillis,
+            timeZone = timeZone
+        )
+        if (!expiryEval.canActivateSchedule) {
+            evaluateAndEnforceExpiryProtection(userId, nowMillis, timeZone)
+            return Result.failure(IllegalStateException("Cannot log dose: medicine is expired."))
+        }
+
+        val todayIso = MedicationScheduleEngine.millisToLocalDateIso(nowMillis, timeZone)
+        val timeHm = MedicationScheduleEngine.millisToLocalTimeHm(nowMillis, timeZone)
+        val occKey = "${userId}_${schedule.id}_prn_${nowMillis}"
+        val record = DoseRecord(
+            occurrenceKey = occKey,
+            userId = userId,
+            scheduleId = schedule.id,
+            medicineId = schedule.medicineId,
+            inventoryItemId = schedule.inventoryItemId,
+            medicineName = schedule.medicineName,
+            strength = schedule.strength,
+            formulation = schedule.formulation,
+            scheduledDateIso = todayIso,
+            scheduledTimeHm = timeHm,
+            scheduledTimestampMillis = nowMillis,
+            configuredDosage = schedule.defaultDosage,
+            dosageUnit = schedule.dosageUnit,
+            routeOfAdministration = schedule.routeOfAdministration,
+            instructions = schedule.instructions,
+            status = DoseStatus.PENDING.key,
+            notificationId = MedicationScheduleEngine.computeNotificationId(occKey),
+            createdAt = nowMillis,
+            updatedAt = nowMillis
+        )
+        val insertedId = dao.insertDoseRecordIgnore(record).toInt()
+        if (insertedId <= 0) {
+            return Result.failure(IllegalStateException("Could not record dose"))
+        }
+        return markDoseTaken(
+            doseRecordId = insertedId,
+            userId = userId,
+            notes = notes,
+            nowMillis = nowMillis,
+            timeZone = timeZone
+        )
     }
 
     /**

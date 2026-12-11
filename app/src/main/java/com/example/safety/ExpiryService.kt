@@ -2,9 +2,11 @@ package com.example.safety
 
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 
 enum class ExpiryStatus {
     EXPIRED, WITHIN_30, WITHIN_60, WITHIN_90, OK
@@ -12,9 +14,10 @@ enum class ExpiryStatus {
 
 /**
  * Authoritative 3-tier expiration classification required across the application:
+ * Expiry dates are Month & Year only (MM/YYYY), effective on the 1st of the expiry month:
+ * - EXPIRED: Current date is on or after the 1st of the expiry month (current month or past).
+ * - EXPIRING_SOON: Expires within the configured warning period (1 <= daysUntil(1st of expiry month) <= warningDays).
  * - ACTIVE: Not expired and outside the configured near-expiration warning period (daysUntil > warningDays).
- * - EXPIRING_SOON: Expires within the configured warning period (1 <= daysUntil <= warningDays).
- * - EXPIRED: Expiry date is today or earlier (daysUntil <= 0).
  */
 enum class MedicineExpirationStatus(val key: String) {
     ACTIVE("ACTIVE"),
@@ -34,16 +37,22 @@ object ExpiryService {
         return LocalDate.now(zoneId)
     }
 
+    fun currentYearMonth(zoneId: ZoneId = ZoneId.systemDefault()): YearMonth {
+        return YearMonth.now(zoneId)
+    }
+
+    fun normalizeToExpiryMonthStart(date: LocalDate): LocalDate {
+        return date.withDayOfMonth(1)
+    }
+
     fun daysUntil(now: LocalDate, expiry: LocalDate): Long {
-        return ChronoUnit.DAYS.between(now, expiry)
+        return ChronoUnit.DAYS.between(now, normalizeToExpiryMonthStart(expiry))
     }
 
     /**
      * Converts epoch milliseconds to a [LocalDate] without off-by-one-day drift.
-     * Note: Material 3 DatePicker returns timestamps aligned to 00:00:00 UTC (exact multiples of 86,400,000 ms).
-     * When a timestamp is an exact UTC midnight value, interpreting it in UTC preserves the exact calendar date
-     * picked by the user in any timezone (including negative offsets like America/Los_Angeles).
-     * Otherwise, it converts using the specified local [zoneId].
+     * Exact UTC midnight timestamps (multiples of 86,400,000 ms) are interpreted in UTC
+     * so every timezone resolves the exact same calendar year/month/day.
      */
     fun millisToLocalDate(
         millis: Long,
@@ -56,14 +65,119 @@ object ExpiryService {
     }
 
     /**
-     * Converts a [LocalDate] to epoch milliseconds at 12:00:00 (noon) in [zoneId] (or end of day 23:59:59.999)
-     * so that both local-zone and UTC-based date inspections resolve to the exact same calendar day.
+     * Converts epoch milliseconds to the expiry [YearMonth].
+     */
+    fun millisToExpiryYearMonth(
+        millis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): YearMonth {
+        return YearMonth.from(millisToLocalDate(millis, zoneId))
+    }
+
+    /**
+     * Stores a Month & Year expiry as UTC midnight on the 1st day of the expiry month.
+     * This aligns with both the 1st-of-month expiry rule and timezone-safe UTC midnight detection.
+     */
+    fun yearMonthToStoredExpiryMillis(yearMonth: YearMonth): Long {
+        return yearMonth.atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+    }
+
+    /**
+     * Converts a [LocalDate] to stored expiry epoch milliseconds normalized to the 1st of its month.
      */
     fun localDateToStoredExpiryMillis(
         date: LocalDate,
-        zoneId: ZoneId = ZoneId.systemDefault()
+        @Suppress("UNUSED_PARAMETER") zoneId: ZoneId = ZoneId.systemDefault()
     ): Long {
-        return date.atTime(23, 59, 59).atZone(zoneId).toInstant().toEpochMilli()
+        return yearMonthToStoredExpiryMillis(YearMonth.from(date))
+    }
+
+    /**
+     * Formats an expiry [YearMonth] as "MM/YYYY" (e.g. "03/2028").
+     */
+    fun formatExpiryMonthYear(yearMonth: YearMonth): String {
+        return String.format(Locale.US, "%02d/%04d", yearMonth.monthValue, yearMonth.year)
+    }
+
+    /**
+     * Formats a [LocalDate] as "MM/YYYY" (e.g. "03/2028").
+     */
+    fun formatExpiryMonthYear(date: LocalDate): String {
+        return formatExpiryMonthYear(YearMonth.from(date))
+    }
+
+    /**
+     * Formats stored expiry epoch milliseconds as "MM/YYYY" (e.g. "03/2028").
+     */
+    fun formatExpiryMonthYear(
+        millis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): String {
+        return formatExpiryMonthYear(millisToExpiryYearMonth(millis, zoneId))
+    }
+
+    /**
+     * Parses month/year expiry inputs such as "MM/YYYY", "M/YYYY", "MM-YYYY", "MM/YY",
+     * "YYYY-MM", "YYYY-MM-DD", or "DD/MM/YYYY" into a [YearMonth].
+     */
+    fun parseExpiryMonthYear(rawInput: String?): YearMonth? {
+        if (rawInput.isNullOrBlank()) return null
+        val normalized = normalizeDigits(rawInput.trim())
+
+        // 1. MM/YYYY, M/YYYY, MM-YYYY, MM.YYYY
+        Regex("""^(\d{1,2})[/\-.](\d{4})$""").matchEntire(normalized)?.let { m ->
+            val month = m.groupValues[1].toIntOrNull() ?: return null
+            val year = m.groupValues[2].toIntOrNull() ?: return null
+            if (month in 1..12 && year in 1990..2100) return YearMonth.of(year, month)
+            return null
+        }
+
+        // 2. MM/YY, M/YY, MM-YY
+        Regex("""^(\d{1,2})[/\-.](\d{2})$""").matchEntire(normalized)?.let { m ->
+            val month = m.groupValues[1].toIntOrNull() ?: return null
+            val yy = m.groupValues[2].toIntOrNull() ?: return null
+            val year = if (yy in 0..69) 2000 + yy else 1900 + yy
+            if (month in 1..12 && year in 1990..2100) return YearMonth.of(year, month)
+            return null
+        }
+
+        // 3. YYYY-MM, YYYY/MM
+        Regex("""^(\d{4})[/\-.](\d{1,2})$""").matchEntire(normalized)?.let { m ->
+            val year = m.groupValues[1].toIntOrNull() ?: return null
+            val month = m.groupValues[2].toIntOrNull() ?: return null
+            if (month in 1..12 && year in 1990..2100) return YearMonth.of(year, month)
+            return null
+        }
+
+        // 4. YYYY-MM-DD or YYYY/MM/DD
+        Regex("""^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})$""").matchEntire(normalized)?.let { m ->
+            val year = m.groupValues[1].toIntOrNull() ?: return null
+            val month = m.groupValues[2].toIntOrNull() ?: return null
+            if (month in 1..12 && year in 1990..2100) return YearMonth.of(year, month)
+            return null
+        }
+
+        // 5. DD/MM/YYYY or DD-MM-YYYY
+        Regex("""^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})$""").matchEntire(normalized)?.let { m ->
+            val month = m.groupValues[2].toIntOrNull() ?: return null
+            val year = m.groupValues[3].toIntOrNull() ?: return null
+            if (month in 1..12 && year in 1990..2100) return YearMonth.of(year, month)
+            return null
+        }
+
+        return null
+    }
+
+    private fun normalizeDigits(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                in '\u0660'..'\u0669' -> sb.append(('0'.code + (ch.code - 0x0660)).toChar())
+                in '\u06F0'..'\u06F9' -> sb.append(('0'.code + (ch.code - 0x06F0)).toChar())
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     /**
@@ -81,7 +195,7 @@ object ExpiryService {
     }
 
     /**
-     * Calculates the number of calendar days between [nowMillis] and [expiryMillis] in [zoneId].
+     * Calculates the number of calendar days between [nowMillis] and the 1st of the expiry month in [zoneId].
      */
     fun daysUntilMillis(
         nowMillis: Long,
@@ -89,14 +203,15 @@ object ExpiryService {
         zoneId: ZoneId = ZoneId.systemDefault()
     ): Long {
         val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-        val expiryDate = millisToLocalDate(expiryMillis, zoneId)
-        return daysUntil(today, expiryDate)
+        val expiryStart = millisToExpiryYearMonth(expiryMillis, zoneId).atDay(1)
+        return ChronoUnit.DAYS.between(today, expiryStart)
     }
 
     /**
      * Shared expiration status calculation used throughout the application.
-     * - EXPIRED: expiry date is today or earlier (daysUntil <= 0)
-     * - EXPIRING_SOON: 1 <= daysUntil <= warningDays (default 7 days)
+     * Medicines expire starting on the 1st of their expiry month:
+     * - EXPIRED: today is in the expiry month or later (daysUntil <= 0)
+     * - EXPIRING_SOON: 1 <= daysUntil(1st of expiry month) <= warningDays
      * - ACTIVE: daysUntil > warningDays
      */
     fun evaluateExpirationStatus(
@@ -113,6 +228,14 @@ object ExpiryService {
         }
     }
 
+    fun evaluateExpirationStatusYearMonth(
+        now: LocalDate,
+        expiry: YearMonth,
+        warningDays: Int = DEFAULT_WARNING_DAYS
+    ): MedicineExpirationStatus {
+        return evaluateExpirationStatus(now, expiry.atDay(1), warningDays)
+    }
+
     fun evaluateExpirationStatusMillis(
         nowMillis: Long,
         expiryMillis: Long?,
@@ -123,21 +246,26 @@ object ExpiryService {
             return MedicineExpirationStatus.EXPIRED
         }
         val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-        val expiryDate = millisToLocalDate(expiryMillis, zoneId)
-        return evaluateExpirationStatus(today, expiryDate, warningDays)
+        val expiryStart = millisToExpiryYearMonth(expiryMillis, zoneId).atDay(1)
+        return evaluateExpirationStatus(today, expiryStart, warningDays)
     }
 
     /**
      * Validation rule for Add Medicine:
-     * The expiry date must be strictly later than today's local date (daysUntil >= 1).
-     * A medicine expiring today or earlier is invalid on entry.
-     * A medicine expiring within the next 7 days (e.g., tomorrow) is valid on entry and classified as EXPIRING_SOON.
+     * Expiry month must be strictly after the current month (since medicines expire on the 1st of their expiry month).
      */
     fun isValidNewMedicineExpiryDate(
         today: LocalDate,
         expiry: LocalDate
     ): Boolean {
-        return daysUntil(today, expiry) >= 1L
+        return YearMonth.from(expiry).isAfter(YearMonth.from(today))
+    }
+
+    fun isValidNewMedicineExpiryYearMonth(
+        today: LocalDate,
+        expiry: YearMonth
+    ): Boolean {
+        return expiry.isAfter(YearMonth.from(today))
     }
 
     fun isValidNewMedicineExpiryMillis(
@@ -147,8 +275,8 @@ object ExpiryService {
     ): Boolean {
         if (expiryMillis == null || expiryMillis <= 0L) return false
         val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-        val expiryDate = millisToLocalDate(expiryMillis, zoneId)
-        return isValidNewMedicineExpiryDate(today, expiryDate)
+        val expiryYm = millisToExpiryYearMonth(expiryMillis, zoneId)
+        return isValidNewMedicineExpiryYearMonth(today, expiryYm)
     }
 
     fun classify(now: LocalDate, expiry: LocalDate): ExpiryStatus {
@@ -160,6 +288,10 @@ object ExpiryService {
             d <= 90 -> ExpiryStatus.WITHIN_90
             else -> ExpiryStatus.OK
         }
+    }
+
+    fun classifyYearMonth(now: LocalDate, expiry: YearMonth): ExpiryStatus {
+        return classify(now, expiry.atDay(1))
     }
 
     fun alertsFor(now: LocalDate, expiry: LocalDate): List<String> {
